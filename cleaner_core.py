@@ -265,31 +265,36 @@ def get_recycle_bin_info(drive_root: str) -> dict:
 # -----------------------------------------------------------------------------
 
 _cached_drive_hardware = None
+_drive_hw_lock = threading.Lock()
+_drive_hw_loading = False
 
-def get_drive_hardware_map() -> dict:
-    """Accurately maps Drive Letters (C, D, etc.) to physical disk models & media types."""
-    global _cached_drive_hardware
-    if _cached_drive_hardware is not None:
-        return _cached_drive_hardware
-
+def _fetch_drive_hardware_map_sync() -> dict:
+    """Fetch Drive Letter -> physical disk model & media type via one PowerShell call."""
     mapping = {}
     try:
-        out1 = run_powershell_hidden('Get-Partition | Where-Object DriveLetter | Select-Object DriveLetter, DiskNumber | ConvertTo-Json -Compress', timeout=5)
-        parts = json.loads(out1) if out1 else []
+        ps_script = (
+            "@{ "
+            "parts = @(Get-Partition | Where-Object DriveLetter | Select-Object DriveLetter, DiskNumber); "
+            "disks = @(Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType) "
+            "} | ConvertTo-Json -Depth 3 -Compress"
+        )
+        out = run_powershell_hidden(ps_script, timeout=6)
+        payload = json.loads(out) if out else {}
+        parts = payload.get('parts') or []
+        disks = payload.get('disks') or []
         if isinstance(parts, dict): parts = [parts]
-
-        out2 = run_powershell_hidden('Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType | ConvertTo-Json -Compress', timeout=5)
-        disks = json.loads(out2) if out2 else []
         if isinstance(disks, dict): disks = [disks]
 
-        disk_dict = {str(d['DeviceId']): d for d in disks}
+        disk_dict = {str(d.get('DeviceId', '')): d for d in disks}
         for p in parts:
-            dl = str(p['DriveLetter']).upper()
+            dl = str(p.get('DriveLetter', '')).upper()
+            if not dl:
+                continue
             dnum = str(p.get('DiskNumber', ''))
             dinfo = disk_dict.get(dnum, {})
-            model = dinfo.get('FriendlyName', '').strip() or f'Ổ đĩa {dl}:'
-            mtype = dinfo.get('MediaType', '').strip() or 'SSD'
-            btype = dinfo.get('BusType', '').strip()
+            model = str(dinfo.get('FriendlyName') or '').strip() or f'Ổ đĩa {dl}:'
+            mtype = str(dinfo.get('MediaType') or '').strip() or 'SSD'
+            btype = str(dinfo.get('BusType') or '').strip()
             full_type = f"{btype} {mtype}".strip() if btype and btype != 'Unknown' else mtype
 
             mapping[dl] = {
@@ -299,14 +304,60 @@ def get_drive_hardware_map() -> dict:
             }
     except Exception as e:
         print(f"[Warning] get_drive_hardware_map failed: {e}")
-
-    _cached_drive_hardware = mapping
     return mapping
+
+def warmup_drive_hardware_map_async():
+    """Populate drive hardware metadata in a background thread so startup never blocks."""
+    global _drive_hw_loading
+    with _drive_hw_lock:
+        if _cached_drive_hardware is not None or _drive_hw_loading:
+            return
+        _drive_hw_loading = True
+
+    def _worker():
+        global _cached_drive_hardware, _drive_hw_loading
+        try:
+            mapping = _fetch_drive_hardware_map_sync()
+            with _drive_hw_lock:
+                _cached_drive_hardware = mapping
+        finally:
+            with _drive_hw_lock:
+                _drive_hw_loading = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+def get_drive_hardware_map(wait: bool = False) -> dict:
+    """Accurately maps Drive Letters (C, D, etc.) to physical disk models & media types."""
+    global _cached_drive_hardware
+    if _cached_drive_hardware is not None:
+        return _cached_drive_hardware
+
+    if not wait:
+        warmup_drive_hardware_map_async()
+        return {}
+
+    mapping = _fetch_drive_hardware_map_sync()
+    with _drive_hw_lock:
+        _cached_drive_hardware = mapping
+    return mapping
+
+def _get_volume_label(root: str, fallback: str) -> str:
+    """Fast Win32 GetVolumeInformationW lookup for drive label without PowerShell."""
+    try:
+        vol_buf = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            root, vol_buf, 261, None, None, None, None, 0
+        )
+        if ok and vol_buf.value.strip():
+            return vol_buf.value.strip()
+    except Exception:
+        pass
+    return fallback
 
 def get_system_drives() -> list:
     """Retrieve all fixed filesystem drives with storage statistics and physical disk info."""
     drives = []
-    hw_map = get_drive_hardware_map()
+    hw_map = get_drive_hardware_map(wait=False)
     
     # Check drive letters from A to Z using Windows kernel32 GetDriveTypeW
     # 3 = DRIVE_FIXED, 2 = DRIVE_REMOVABLE
@@ -332,10 +383,10 @@ def get_system_drives() -> list:
                 # Check recycle bin
                 rb = get_recycle_bin_info(root)
                 
-                # Match physical disk name/type accurately from partition mapping
+                # Match physical disk name/type accurately from partition mapping (or fast Win32 label while warming up)
                 hw_info = hw_map.get(letter, {})
-                friendly_name = hw_info.get('name', f"Ổ đĩa {letter}:")
-                media_type = hw_info.get('media_type', "SSD")
+                friendly_name = hw_info.get('name') or _get_volume_label(root, f"Ổ đĩa {letter}:")
+                media_type = hw_info.get('media_type') or ("Local Disk" if drive_type == 3 else "Removable")
 
                 drives.append({
                     "letter": letter,
@@ -1739,42 +1790,42 @@ def get_disks_health_smart(force_refresh: bool = False) -> list:
 
     results = []
     try:
-        # 1. Fetch partition mapping (which drive letters belong to which disk)
+        # Query partition map, physical disks, and optional reliability counters in one PowerShell call
+        rel_expr = (
+            "try { @(Get-PhysicalDisk | Get-StorageReliabilityCounter | "
+            "Select-Object DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsTotal, WriteErrorsTotal) } catch { @() }"
+            if is_admin()
+            else "@()"
+        )
+        ps_script = (
+            "@{ "
+            "parts = @(Get-Partition | Where-Object DriveLetter | Select-Object DriveLetter, DiskNumber); "
+            "disks = @(Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType, OperationalStatus, HealthStatus, Size); "
+            f"rels = {rel_expr} "
+            "} | ConvertTo-Json -Depth 3 -Compress"
+        )
+        out_all = run_powershell_hidden(ps_script, timeout=7)
+        payload = json.loads(out_all) if out_all else {}
+
         part_map = {}
-        try:
-            out_part = run_powershell_hidden('Get-Partition | Where-Object DriveLetter | Select-Object DriveLetter, DiskNumber | ConvertTo-Json -Compress', timeout=5)
-            if out_part:
-                parts = json.loads(out_part)
-                if isinstance(parts, dict): parts = [parts]
-                for p in parts:
-                    dnum = str(p.get('DiskNumber', ''))
-                    dl = str(p.get('DriveLetter', '')).upper()
-                    if dnum:
-                        part_map.setdefault(dnum, []).append(dl)
-        except Exception:
-            pass
+        parts = payload.get('parts') or []
+        if isinstance(parts, dict): parts = [parts]
+        for p in parts:
+            dnum = str(p.get('DiskNumber', ''))
+            dl = str(p.get('DriveLetter', '')).upper()
+            if dnum and dl:
+                part_map.setdefault(dnum, []).append(dl)
 
-        # 2. Fetch Physical Disks
-        out_disk = run_powershell_hidden('Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType, OperationalStatus, HealthStatus, Size | ConvertTo-Json -Compress', timeout=5)
-        disks = []
-        if out_disk:
-            disks = json.loads(out_disk)
-            if isinstance(disks, dict): disks = [disks]
+        disks = payload.get('disks') or []
+        if isinstance(disks, dict): disks = [disks]
 
-        # 3. If Admin, query Storage Reliability Counters (Temperature, Wear, PowerOnHours, Errors)
         reliability = {}
-        if is_admin():
-            try:
-                out_rel = run_powershell_hidden('Get-PhysicalDisk | Get-StorageReliabilityCounter | Select-Object DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsTotal, WriteErrorsTotal | ConvertTo-Json -Compress', timeout=6)
-                if out_rel:
-                    rels = json.loads(out_rel)
-                    if isinstance(rels, dict): rels = [rels]
-                    for r in rels:
-                        did = str(r.get('DeviceId', ''))
-                        if did:
-                            reliability[did] = r
-            except Exception:
-                pass
+        rels = payload.get('rels') or []
+        if isinstance(rels, dict): rels = [rels]
+        for r in rels:
+            did = str(r.get('DeviceId', ''))
+            if did:
+                reliability[did] = r
 
         # 4. Construct unified disk health objects
         for d in disks:
@@ -2878,7 +2929,15 @@ def get_tuning_telemetry() -> dict:
     }
 
 
+_nvidia_smi_checked = False
+_nvidia_smi_path = None
+
 def _get_nvidia_telemetry() -> dict:
+    global _nvidia_smi_checked, _nvidia_smi_path
+    if not _nvidia_smi_checked:
+        _nvidia_smi_path = shutil.which("nvidia-smi")
+        _nvidia_smi_checked = True
+
     flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
     info = {
         "available": False,
@@ -2890,10 +2949,12 @@ def _get_nvidia_telemetry() -> dict:
         "mem_clock_mhz": None,
         "util_pct": None,
     }
+    if not _nvidia_smi_path:
+        return info
     try:
         res = subprocess.run(
             [
-                "nvidia-smi",
+                _nvidia_smi_path,
                 "--query-gpu=name,pstate,temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
@@ -3057,15 +3118,22 @@ def _apply_setting_action(setting_id: str, value) -> dict:
 def get_system_tuning_status() -> dict:
     """Inspect live NVIDIA telemetry, power plan, Windows registry states, and iGPU app routing."""
     admin = is_admin()
-    telemetry = _get_nvidia_telemetry()
     display_mux = _get_display_mux_info()
-    hw = _get_hardware_profile(telemetry, display_mux)
     refresh_hz = _get_display_refresh_hz()
     rec_fps = _recommended_max_fps(refresh_hz)
-    pwr = _query_powercfg_all()
-    pvals = pwr["values"]
 
-    nv_ok, nv_raw = _read_nvdrs_raw(list(_NVIDIA_PROFILE_KEYS.values()))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_tele = pool.submit(_get_nvidia_telemetry)
+        f_pwr = pool.submit(_query_powercfg_all)
+        f_nv = pool.submit(_read_nvdrs_raw, list(_NVIDIA_PROFILE_KEYS.values()))
+        f_apps = pool.submit(_discover_offload_apps)
+        telemetry = f_tele.result()
+        pwr = f_pwr.result()
+        nv_ok, nv_raw = f_nv.result()
+        discovered_apps = f_apps.result()
+
+    hw = _get_hardware_profile(telemetry, display_mux)
+    pvals = pwr["values"]
 
     def _nv_val(sid: int, default: int = 0) -> int:
         entry = nv_raw.get(sid)
@@ -3346,7 +3414,7 @@ def get_system_tuning_status() -> dict:
         },
     ]
 
-    apps = _discover_offload_apps() if hw["can_offload_igpu"] else []
+    apps = discovered_apps if hw["can_offload_igpu"] else []
     available_settings = [s for s in settings if s["available"]]
     optimal_count = sum(1 for s in available_settings if s["is_optimal"])
     total_count = len(available_settings)
@@ -3510,62 +3578,93 @@ def _scan_game_gpu_findings(dgpu_label: str, display_mux: dict) -> list:
     return findings
 
 
-def _measure_deletable_temp_junk(cat: dict) -> tuple:
-    """Count actually unlocked (deletable) files and bytes in User Temp so active app locks are ignored."""
+def _fast_estimate_user_temp_junk(cat: dict, time_budget_sec: float = 1.2) -> dict:
+    """Single-pass fast estimation of User Temp total & deletable junk without opening every file."""
     if not cat:
-        return 0, 0
+        return {"total_bytes": 0, "total_formatted": "0 B", "total_files": 0, "deletable_bytes": 0, "deletable_files": 0}
+
+    start_ts = time.monotonic()
+    now_wall = time.time()
+    total_bytes = 0
+    total_files = 0
     deletable_bytes = 0
     deletable_files = 0
+    budget_hit = False
+
     for base_path in expand_category_paths(cat):
         if os.path.isfile(base_path):
             try:
-                with open(base_path, "r+b"):
-                    pass
-                deletable_bytes += os.path.getsize(base_path)
-                deletable_files += 1
+                st = os.stat(base_path)
+                sz = st.st_size
+                total_bytes += sz
+                total_files += 1
+                if (now_wall - st.st_mtime) >= 60.0:
+                    deletable_bytes += sz
+                    deletable_files += 1
             except OSError:
                 pass
             continue
+
         stack = [base_path]
         while stack:
+            if (time.monotonic() - start_ts) >= time_budget_sec:
+                budget_hit = True
+                break
             cur = stack.pop()
             try:
                 with os.scandir(cur) as it:
                     for entry in it:
                         try:
                             if entry.is_file(follow_symlinks=False):
-                                with open(entry.path, "r+b"):
-                                    pass
-                                deletable_bytes += entry.stat(follow_symlinks=False).st_size
-                                deletable_files += 1
+                                st = entry.stat(follow_symlinks=False)
+                                sz = st.st_size
+                                total_bytes += sz
+                                total_files += 1
+                                # Files touched in the last 60s are likely held open by active apps
+                                if (now_wall - st.st_mtime) >= 60.0:
+                                    deletable_bytes += sz
+                                    deletable_files += 1
                             elif entry.is_dir(follow_symlinks=False):
-                                stack.append(entry.path)
+                                # Skip active PyInstaller _MEI* runtime directories
+                                if not entry.name.startswith("_MEI"):
+                                    stack.append(entry.path)
                         except OSError:
                             pass
+                        if (total_files & 255) == 0 and (time.monotonic() - start_ts) >= time_budget_sec:
+                            budget_hit = True
+                            break
             except OSError:
                 pass
-    return deletable_bytes, deletable_files
+            if budget_hit:
+                break
+        if budget_hit:
+            break
+
+    return {
+        "total_bytes": total_bytes,
+        "total_formatted": format_bytes(total_bytes),
+        "total_files": total_files,
+        "deletable_bytes": deletable_bytes,
+        "deletable_files": deletable_files,
+    }
 
 
 def analyze_system_ai() -> dict:
     """AI-assisted hardware profiling & diagnostic scanner returning actionable optimization findings."""
-    tuning = get_system_tuning_status()
+    user_temp_cat = next((c for c in JUNK_CATEGORIES if c["id"] == "user_temp"), None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_tuning = pool.submit(get_system_tuning_status)
+        f_temp = pool.submit(_fast_estimate_user_temp_junk, user_temp_cat)
+        tuning = f_tuning.result()
+        temp_scan = f_temp.result()
+
     hw = tuning["hardware_profile"]
     display_mux = tuning["display_mux"]
     telemetry = tuning["telemetry"]
     mem = get_memory_status()
 
-    user_temp_cat = next((c for c in JUNK_CATEGORIES if c["id"] == "user_temp"), None)
-    temp_scan = (
-        scan_single_junk_category(user_temp_cat)
-        if user_temp_cat
-        else {"total_bytes": 0, "total_formatted": "0 B", "total_files": 0}
-    )
-    deletable_temp_bytes, deletable_temp_files = (
-        _measure_deletable_temp_junk(user_temp_cat)
-        if temp_scan["total_bytes"] >= 150 * 1024 * 1024
-        else (temp_scan["total_bytes"], temp_scan["total_files"])
-    )
+    deletable_temp_bytes = temp_scan["deletable_bytes"]
+    deletable_temp_files = temp_scan["deletable_files"]
 
     dgpu_label = telemetry["name"] if telemetry.get("available") else "Card đồ họa rời"
     igpu_short = display_mux.get("igpu_short", "iGPU")

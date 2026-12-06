@@ -137,10 +137,12 @@ function setupNavigation() {
       }
 
       if (targetTabId === 'tab-tuning') {
-        loadTuningStatus();
+        if (state.tuningStatus) {
+          renderTuningView(state.tuningStatus);
+        }
         runAiSmartScan(true);
         if (!state.tuningPollTimer) {
-          state.tuningPollTimer = setInterval(pollTuningTelemetry, 2000);
+          state.tuningPollTimer = setInterval(pollTuningTelemetry, 3000);
         }
       } else {
         if (state.tuningPollTimer) {
@@ -1677,10 +1679,12 @@ window.__setCleanPCBgPaused = function setCleanPCBgPaused(paused) {
         state.memoryPollTimer = setInterval(loadMemoryStatus, 2000);
       }
     } else if (tabId === 'tab-tuning') {
-      loadTuningStatus();
+      if (state.tuningStatus) {
+        renderTuningView(state.tuningStatus);
+      }
       runAiSmartScan(true);
       if (!state.tuningPollTimer) {
-        state.tuningPollTimer = setInterval(pollTuningTelemetry, 2000);
+        state.tuningPollTimer = setInterval(pollTuningTelemetry, 3000);
       }
     }
   }
@@ -1739,6 +1743,10 @@ async function pollTuningTelemetry() {
     const res = await fetch('/api/tuning/telemetry');
     const data = await res.json();
     if (data.error) return;
+    if (data.telemetry && data.telemetry.available === false && state.tuningPollTimer) {
+      clearInterval(state.tuningPollTimer);
+      state.tuningPollTimer = null;
+    }
     const prevHz = state.tuningStatus ? state.tuningStatus.display_hz : null;
     updateTuningTelemetryCards(data.telemetry, data.display_hz);
     if (state.tuningStatus) {

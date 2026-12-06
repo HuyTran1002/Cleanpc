@@ -240,7 +240,7 @@ def show_main_window(icon=None, item=None):
         print(f"[show_main_window error]: {e}")
 
 def hide_main_window(icon=None, item=None):
-    """Minimize main window to tray, suspend WebView2 processes, and trim working set."""
+    """Minimize main window to tray and suspend WebView2 processes."""
     global main_window
     try:
         if main_window:
@@ -249,14 +249,6 @@ def hide_main_window(icon=None, item=None):
             hwnd = get_window_hwnd()
             if hwnd:
                 ctypes.windll.user32.ShowWindow(hwnd, 0)
-
-        # Aggressively trim process working set on hide to minimize background RAM footprint
-        try:
-            h_proc = cleaner_core._kernel32.GetCurrentProcess()
-            if cleaner_core._K32EmptyWorkingSet:
-                cleaner_core._K32EmptyWorkingSet(h_proc)
-        except Exception:
-            pass
     except Exception as e:
         print(f"[hide_main_window error]: {e}")
 
@@ -649,27 +641,33 @@ def is_admin():
 
 def start_embedded_server(port=8899):
     """Start local Threaded HTTP server in background daemon thread."""
-    try:
-        import run
-        run.free_port(port)
-    except Exception:
-        pass
-
-    try:
-        httpd = app.ThreadedHTTPServer((app.HOST, port), app.CleanPCHandler)
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t.start()
-        return port
-    except Exception as e:
-        print(f"[Warning] Failed to start embedded server on port {port}: {e}")
+    for attempt in range(2):
         try:
-            httpd = app.ThreadedHTTPServer((app.HOST, 0), app.CleanPCHandler)
-            assigned_port = httpd.server_address[1]
+            httpd = app.ThreadedHTTPServer((app.HOST, port), app.CleanPCHandler)
             t = threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
-            return assigned_port
-        except Exception:
-            return None
+            return port
+        except OSError as e:
+            if attempt == 0:
+                try:
+                    import run
+                    run.free_port(port)
+                except Exception:
+                    pass
+                continue
+            print(f"[Warning] Failed to start embedded server on port {port}: {e}")
+        except Exception as e:
+            print(f"[Warning] Failed to start embedded server on port {port}: {e}")
+            break
+
+    try:
+        httpd = app.ThreadedHTTPServer((app.HOST, 0), app.CleanPCHandler)
+        assigned_port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        return assigned_port
+    except Exception:
+        return None
 
 def get_optimal_window_geometry():
     """
@@ -755,11 +753,9 @@ def main():
     # 1. Enforce single instance across the system
     acquire_single_instance()
 
-    # 2. Self-heal autostart configuration to match active executable
-    try:
-        cleaner_core.sync_autostart_target()
-    except Exception:
-        pass
+    # 2. Self-heal autostart & warm up drive hardware cache in background so startup never blocks
+    threading.Thread(target=lambda: cleaner_core.sync_autostart_target(), daemon=True).start()
+    cleaner_core.warmup_drive_hardware_map_async()
 
     # If launched with --admin and not yet elevated, prompt UAC natively
     if "--admin" in sys.argv and not is_admin():
