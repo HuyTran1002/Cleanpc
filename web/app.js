@@ -19,6 +19,7 @@ const state = {
   tuningStatus: null,
   isTuningBusy: false,
   tuningPollTimer: null,
+  aiProfile: 'balanced',
   aiAnalysis: null,
   selectedAiFindingIds: new Set(),
   isAiBusy: false
@@ -978,15 +979,34 @@ function setupEventListeners() {
 
   // Performance & Cooling Tuning Buttons
   const btnTuningRefresh = document.getElementById('btn-tuning-refresh');
-  if (btnTuningRefresh) btnTuningRefresh.addEventListener('click', () => loadTuningStatus(true));
+  if (btnTuningRefresh) btnTuningRefresh.addEventListener('click', () => loadTuningStatus(true, state.aiAnalysis ? state.aiProfile : null));
   const btnTuningAiScan = document.getElementById('btn-tuning-ai-scan');
-  if (btnTuningAiScan) btnTuningAiScan.addEventListener('click', () => runAiSmartScan(false));
+  if (btnTuningAiScan) btnTuningAiScan.addEventListener('click', () => runAiSmartScan(false, state.aiAnalysis ? state.aiProfile : null));
+  document.querySelectorAll('.ai-profile-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (state.isAiBusy || state.isTuningBusy) return;
+      const profile = btn.getAttribute('data-profile');
+      if (!profile) return;
+      syncAiProfileButtons(profile);
+      runAiSmartScan(false, state.aiProfile);
+    });
+  });
+  const btnPingDns = document.getElementById('btn-ping-dns');
+  if (btnPingDns) btnPingDns.addEventListener('click', runDnsPingBenchmark);
+  document.querySelectorAll('.dns-preset-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const preset = btn.getAttribute('data-dns-preset');
+      if (preset) applyDnsPreset(preset);
+    });
+  });
   const btnAiApplySelected = document.getElementById('btn-ai-apply-selected');
   if (btnAiApplySelected) btnAiApplySelected.addEventListener('click', applyAiSmartRecommendations);
   const btnAiSelectAll = document.getElementById('btn-ai-select-all');
   if (btnAiSelectAll) {
     btnAiSelectAll.addEventListener('click', () => {
-      (state.aiAnalysis?.findings || []).forEach(f => state.selectedAiFindingIds.add(f.id));
+      (state.aiAnalysis?.findings || []).forEach(f => {
+        if (!isAdvisoryFinding(f)) state.selectedAiFindingIds.add(f.id);
+      });
       renderAiDiagnostic(state.aiAnalysis);
     });
   }
@@ -1697,12 +1717,31 @@ document.addEventListener('visibilitychange', () => {
 // -----------------------------------------------------------------------------
 // Performance, NVIDIA GPU & Cooling Tuner Controller
 // -----------------------------------------------------------------------------
-async function loadTuningStatus(showFeedback = false) {
+function syncAiProfileButtons(profile) {
+  if (profile) {
+    state.aiProfile = profile;
+  }
+  document.querySelectorAll('.ai-profile-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-profile') === state.aiProfile);
+  });
+}
+
+function isAdvisoryFinding(f) {
+  return Boolean(f && (f.action_type === 'advisory' || String(f.id || '').startsWith('info:')));
+}
+
+async function loadTuningStatus(showFeedback = false, profile = null) {
   try {
-    const res = await fetch('/api/tuning/status');
+    const url = profile
+      ? `/api/tuning/status?profile=${encodeURIComponent(profile)}`
+      : '/api/tuning/status';
+    const res = await fetch(url);
     const data = await res.json();
     if (data.error) throw new Error(data.error);
     state.tuningStatus = data;
+    if (data.ai_profile && !profile) {
+      syncAiProfileButtons(data.ai_profile);
+    }
     renderTuningView(data);
     if (showFeedback) {
       showToast('Đã cập nhật trạng thái GPU & Power Plan mới nhất.', 'info');
@@ -1715,20 +1754,29 @@ async function loadTuningStatus(showFeedback = false) {
   }
 }
 
-function updateTuningTelemetryCards(tele, displayHz) {
+function updateTuningTelemetryCards(tele, displayHz, hw, mux) {
   const t = tele || {};
   const setText = (id, text) => {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
   };
-  setText('tuning-gpu-name', t.name || 'Không phát hiện NVIDIA GPU');
   const pstateEl = document.getElementById('tuning-gpu-pstate');
-  if (pstateEl) {
-    if (t.available) {
+  if (t.available) {
+    setText('tuning-gpu-kicker', 'NVIDIA GPU TRỰC TIẾP');
+    setText('tuning-gpu-name', t.name || 'NVIDIA GPU');
+    if (pstateEl) {
       const utilStr = (t.util_pct !== null && t.util_pct !== undefined) ? ` • ${Math.round(t.util_pct)}%` : '';
       pstateEl.textContent = `P-State ${t.pstate}${utilStr}`;
-    } else {
-      pstateEl.textContent = 'Offline';
+      pstateEl.style.background = 'rgba(16,185,129,0.15)';
+      pstateEl.style.color = 'var(--success)';
+    }
+  } else {
+    setText('tuning-gpu-kicker', 'ĐỒ HỌA & PHẦN CỨNG');
+    setText('tuning-gpu-name', (hw && hw.primary_gpu_name) || (mux && mux.active_gpu) || 'Đồ họa tích hợp Windows');
+    if (pstateEl) {
+      pstateEl.textContent = (hw && hw.form_factor_label) ? hw.form_factor_label : 'iGPU / Active';
+      pstateEl.style.background = 'rgba(6,182,212,0.14)';
+      pstateEl.style.color = 'var(--primary)';
     }
   }
   setText('tuning-gpu-temp', t.temp_c !== null && t.temp_c !== undefined ? `${t.temp_c.toFixed(1)} °C` : '-- °C');
@@ -1748,12 +1796,17 @@ async function pollTuningTelemetry() {
       state.tuningPollTimer = null;
     }
     const prevHz = state.tuningStatus ? state.tuningStatus.display_hz : null;
-    updateTuningTelemetryCards(data.telemetry, data.display_hz);
+    updateTuningTelemetryCards(
+      data.telemetry,
+      data.display_hz,
+      state.tuningStatus ? state.tuningStatus.hardware_profile : null,
+      state.tuningStatus ? state.tuningStatus.display_mux : null
+    );
     if (state.tuningStatus) {
       state.tuningStatus.telemetry = data.telemetry;
       if (data.display_hz && prevHz && data.display_hz !== prevHz) {
         state.tuningStatus.display_hz = data.display_hz;
-        loadTuningStatus();
+        loadTuningStatus(false, state.aiProfile);
       }
     }
   } catch (_) {}
@@ -1762,15 +1815,20 @@ async function pollTuningTelemetry() {
 function renderTuningView(data) {
   if (!data) return;
 
+  if (data.ai_profile) {
+    syncAiProfileButtons(data.ai_profile);
+  }
+
   const adminBanner = document.getElementById('tuning-admin-banner');
   if (adminBanner) {
     adminBanner.style.display = data.is_admin ? 'none' : 'flex';
   }
 
   const mux = data.display_mux || {};
+  const isLaptop = Boolean(data.hardware_profile && data.hardware_profile.is_laptop);
   const muxBanner = document.getElementById('tuning-mux-banner');
   if (muxBanner) {
-    muxBanner.style.display = mux.dgpu_only_active ? 'flex' : 'none';
+    muxBanner.style.display = (isLaptop && mux.dgpu_only_active) ? 'flex' : 'none';
   }
   const igpuShort = mux.igpu_short || 'iGPU';
 
@@ -1778,7 +1836,7 @@ function renderTuningView(data) {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
   };
-  updateTuningTelemetryCards(data.telemetry, data.display_hz);
+  updateTuningTelemetryCards(data.telemetry, data.display_hz, data.hardware_profile, data.display_mux);
 
   const summary = data.summary || {};
   setText('tuning-power-scheme', `Power Plan: ${data.power_scheme || 'Balanced'}`);
@@ -1790,7 +1848,8 @@ function renderTuningView(data) {
 
   const groupsContainer = document.getElementById('tuning-groups-container');
   if (groupsContainer) {
-    const groups = data.groups || [];
+    const hasNvidia = Boolean(data.hardware_profile && data.hardware_profile.has_nvidia);
+    const groups = (data.groups || []).filter(g => g.id !== 'nvidia' || hasNvidia);
     const settings = data.settings || [];
 
     groupsContainer.innerHTML = groups.map(group => {
@@ -1902,7 +1961,10 @@ function renderTuningView(data) {
 }
 
 async function applySingleTuning(id, value) {
-  if (state.isTuningBusy) return;
+  if (state.isTuningBusy) {
+    if (state.tuningStatus) renderTuningView(state.tuningStatus);
+    return;
+  }
   state.isTuningBusy = true;
   try {
     const res = await fetch('/api/tuning/apply', {
@@ -1914,21 +1976,26 @@ async function applySingleTuning(id, value) {
     if (d.status) renderTuningView(d.status);
     if (d.success) {
       showToast(d.message || 'Đã cập nhật thiết lập.', d.requires_reboot ? 'warning' : 'success');
-      runAiSmartScan(true);
+      if (!state.isAiBusy) {
+        await runAiSmartScan(true, state.aiProfile);
+      }
     } else {
       showToast(d.need_admin ? 'Cần chạy CleanPC với quyền Administrator để đổi mục này!' : (d.error || 'Không thể cập nhật thiết lập.'), 'warning');
-      await loadTuningStatus();
+      await loadTuningStatus(false, state.aiProfile);
     }
   } catch (e) {
     showToast(`Lỗi cập nhật: ${e.message}`, 'danger');
-    await loadTuningStatus();
+    await loadTuningStatus(false, state.aiProfile);
   } finally {
     state.isTuningBusy = false;
   }
 }
 
 async function toggleOffloadApp(path, enabled) {
-  if (state.isTuningBusy) return;
+  if (state.isTuningBusy) {
+    if (state.tuningStatus) renderTuningView(state.tuningStatus);
+    return;
+  }
   state.isTuningBusy = true;
   try {
     const res = await fetch('/api/tuning/toggle_app', {
@@ -1940,13 +2007,16 @@ async function toggleOffloadApp(path, enabled) {
     if (d.status) renderTuningView(d.status);
     if (d.success) {
       showToast(d.message, 'success');
-      runAiSmartScan(true);
+      if (!state.isAiBusy) {
+        await runAiSmartScan(true, state.aiProfile);
+      }
     } else {
       showToast(d.error || 'Không thể thay đổi GPU cho ứng dụng này.', 'warning');
-      await loadTuningStatus();
+      await loadTuningStatus(false, state.aiProfile);
     }
   } catch (e) {
     showToast(`Lỗi: ${e.message}`, 'danger');
+    await loadTuningStatus(false, state.aiProfile);
   } finally {
     state.isTuningBusy = false;
   }
@@ -1962,15 +2032,21 @@ async function runOptimizeAllTuning() {
   }
   try {
     if (!state.aiAnalysis) {
-      await runAiSmartScan(true);
+      await runAiSmartScan(true, state.aiProfile);
     }
     const findings = (state.aiAnalysis && state.aiAnalysis.findings) || [];
-    if (findings.length === 0) {
-      showToast('Hệ thống đã ở trạng thái tối ưu hoàn hảo (100/100), không có điểm nghẽn nào cần sửa!', 'success');
+    const actionableFindings = findings.filter(f => !isAdvisoryFinding(f));
+    if (actionableFindings.length === 0) {
+      showToast(
+        findings.length === 0
+          ? 'Hệ thống đã ở trạng thái tối ưu hoàn hảo (100/100), không có điểm nghẽn nào cần sửa!'
+          : 'Chỉ có cảnh báo tham khảo, không có mục tự động tối ưu nào cần áp dụng.',
+        'success'
+      );
       return;
     }
     if (state.selectedAiFindingIds.size === 0) {
-      findings.forEach(f => state.selectedAiFindingIds.add(f.id));
+      actionableFindings.forEach(f => state.selectedAiFindingIds.add(f.id));
       document.querySelectorAll('.ai-finding-chk').forEach(chk => {
         chk.checked = true;
       });
@@ -2001,7 +2077,7 @@ async function runRestoreTuningDefaults() {
     const d = await res.json();
     if (d.status) renderTuningView(d.status);
     showToast(d.message || 'Đã khôi phục cấu hình mặc định.', d.success ? 'success' : 'warning');
-    await runAiSmartScan(true);
+    await runAiSmartScan(true, state.aiProfile);
   } catch (e) {
     showToast(`Lỗi khôi phục: ${e.message}`, 'danger');
   } finally {
@@ -2014,9 +2090,96 @@ async function runRestoreTuningDefaults() {
 }
 
 // -----------------------------------------------------------------------------
+// DNS Ping Benchmark & Quick Apply Controller
+// -----------------------------------------------------------------------------
+async function runDnsPingBenchmark() {
+  const btn = document.getElementById('btn-ping-dns');
+  const resultsEl = document.getElementById('dns-ping-results');
+  if (btn && btn.disabled) return;
+
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Đang đo Ping...';
+  }
+  if (resultsEl) {
+    resultsEl.innerHTML = `<span class="dns-hint">Đang đo độ trễ tới 1.1.1.1, 8.8.8.8 và 9.9.9.9...</span>`;
+  }
+
+  try {
+    const res = await fetch('/api/tuning/ping_dns');
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+
+    const servers = data.servers || [];
+    if (!resultsEl) return;
+    if (servers.length === 0) {
+      resultsEl.innerHTML = `<span class="dns-hint">Không có kết quả đo DNS.</span>`;
+      return;
+    }
+
+    resultsEl.innerHTML = servers.map(s => {
+      const isBest = Boolean(data.best_id && s.id === data.best_id);
+      const msText = (s.reachable && s.latency_ms !== null && s.latency_ms !== undefined)
+        ? `${Number(s.latency_ms).toFixed(1)} ms`
+        : 'Timeout';
+      const bestTag = isBest ? `<span class="dns-best-tag">Nhanh nhất</span>` : '';
+      return `
+        <div class="dns-pill ${isBest ? 'best' : ''} ${!s.reachable ? 'unreachable' : ''}">
+          <span class="dns-pill-name">${escapeHtml(s.name)} (${escapeHtml(s.ip)})</span>
+          <strong class="dns-pill-ms">${escapeHtml(msText)}</strong>
+          ${bestTag}
+        </div>
+      `;
+    }).join('');
+  } catch (e) {
+    if (resultsEl) {
+      resultsEl.innerHTML = `<span class="dns-hint" style="color:var(--danger);">Lỗi đo ping DNS: ${escapeHtml(e.message)}</span>`;
+    }
+    showToast(`Lỗi đo ping DNS: ${e.message}`, 'danger');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText || 'Đo Ping DNS';
+    }
+  }
+}
+
+async function applyDnsPreset(preset) {
+  const btns = document.querySelectorAll('.dns-preset-btn');
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    const res = await fetch('/api/tuning/apply_dns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset })
+    });
+    const d = await res.json();
+    if (d.error) throw new Error(d.error);
+    if (d.success) {
+      btns.forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-dns-preset') === preset);
+      });
+      showToast(d.message || 'Đã cập nhật DNS thành công.', 'success');
+    } else {
+      showToast(
+        d.need_admin
+          ? (d.message || 'Đổi DNS hệ thống yêu cầu quyền Administrator!')
+          : (d.message || 'Không thể đổi DNS.'),
+        'warning'
+      );
+    }
+  } catch (e) {
+    showToast(`Lỗi đổi DNS: ${e.message}`, 'danger');
+  } finally {
+    btns.forEach(b => { b.disabled = false; });
+  }
+}
+
+// -----------------------------------------------------------------------------
 // AI Smart Diagnostic & Auto-Optimizer Controller
 // -----------------------------------------------------------------------------
-async function runAiSmartScan(autoSilent = false) {
+async function runAiSmartScan(autoSilent = false, profile = null) {
   if (state.isAiBusy) return;
   const btn = document.getElementById('btn-tuning-ai-scan');
   const origHtml = btn ? btn.innerHTML : '';
@@ -2032,17 +2195,23 @@ async function runAiSmartScan(autoSilent = false) {
   }
 
   try {
+    const payload = profile ? { profile } : {};
     const res = await fetch('/api/tuning/ai_analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}'
+      body: JSON.stringify(payload)
     });
     const data = await res.json();
     if (data.error) throw new Error(data.error);
 
+    if (data.ai_profile) {
+      syncAiProfileButtons(data.ai_profile);
+    }
     state.aiAnalysis = data;
     state.selectedAiFindingIds.clear();
-    (data.findings || []).forEach(f => state.selectedAiFindingIds.add(f.id));
+    (data.findings || []).forEach(f => {
+      if (!isAdvisoryFinding(f)) state.selectedAiFindingIds.add(f.id);
+    });
     renderAiDiagnostic(data);
 
     if (data.status) {
@@ -2089,12 +2258,20 @@ function renderAiDiagnostic(data) {
   if (!data) return;
   const hw = data.hardware_profile || {};
   const tele = data.telemetry || {};
-  const dgpuName = tele.available ? tele.name : 'GPU mặc định';
+  const dgpuName = tele.available ? tele.name : (hw.primary_gpu_name || 'Đồ họa tích hợp');
   const hzText = data.display_hz ? `${data.display_hz}Hz` : '--Hz';
 
   const hwEl = document.getElementById('ai-diagnostic-hw');
   if (hwEl) {
-    hwEl.textContent = `${hw.form_factor_label || 'PC Windows'} • ${hw.cpu_name || 'CPU'} • ${dgpuName} • ${hzText}`;
+    const hwParts = [
+      hw.form_factor_label || 'PC Windows',
+      hw.cpu_name || 'CPU',
+      hw.logical_cores ? `${hw.logical_cores} luồng` : null,
+      hw.total_ram_gb ? `${hw.total_ram_gb} GB RAM` : null,
+      dgpuName,
+      hzText
+    ].filter(Boolean);
+    hwEl.textContent = hwParts.join(' • ');
   }
 
   const scoreEl = document.getElementById('ai-diagnostic-score');
@@ -2132,31 +2309,53 @@ function renderAiDiagnostic(data) {
     low: 'Nhẹ'
   };
 
+  let actionableCount = 0;
+
   listEl.innerHTML = findings.map(f => {
-    const checked = state.selectedAiFindingIds.has(f.id) ? 'checked' : '';
+    const advisory = isAdvisoryFinding(f);
+    if (!advisory) actionableCount += 1;
+
+    const checked = !advisory && state.selectedAiFindingIds.has(f.id) ? 'checked' : '';
     const sevClass = f.severity === 'high' ? 'high' : (f.severity === 'low' ? 'low' : 'medium');
     const sevText = sevLabels[f.severity] || 'Khuyên tối ưu';
     const adminPill = (f.requires_admin && !data.is_admin)
       ? `<span class="tuning-pill admin">Cần Admin</span>`
       : '';
+    const advisoryPill = advisory
+      ? `<span class="tuning-pill advisory">Cảnh báo</span>`
+      : '';
+
+    const bodyHtml = `
+      <div class="ai-finding-body">
+        <div class="ai-finding-top">
+          <span class="ai-sev-pill ${sevClass}">${sevText}</span>
+          ${advisoryPill}
+          <span class="tuning-pill admin">${escapeHtml(f.category)}</span>
+          ${adminPill}
+          <strong class="ai-finding-title">${escapeHtml(f.title)}</strong>
+        </div>
+        <div class="ai-finding-diff">
+          <span>Hiện tại: <em>${escapeHtml(f.current_label)}</em></span>
+          <span class="ai-arrow">→</span>
+          <span class="ai-rec-val">Đề xuất: <strong>${escapeHtml(f.recommended_label)}</strong></span>
+        </div>
+        <div class="ai-finding-reason">${escapeHtml(f.reason)}</div>
+      </div>
+    `;
+
+    if (advisory) {
+      return `
+        <div class="ai-finding-row ai-finding-advisory">
+          <span class="ai-advisory-icon" aria-hidden="true">⚠️</span>
+          ${bodyHtml}
+        </div>
+      `;
+    }
 
     return `
       <label class="ai-finding-row">
         <input type="checkbox" class="custom-checkbox ai-finding-chk" data-finding-id="${escapeHtml(f.id)}" ${checked}>
-        <div class="ai-finding-body">
-          <div class="ai-finding-top">
-            <span class="ai-sev-pill ${sevClass}">${sevText}</span>
-            <span class="tuning-pill admin">${escapeHtml(f.category)}</span>
-            ${adminPill}
-            <strong class="ai-finding-title">${escapeHtml(f.title)}</strong>
-          </div>
-          <div class="ai-finding-diff">
-            <span>Hiện tại: <em>${escapeHtml(f.current_label)}</em></span>
-            <span class="ai-arrow">→</span>
-            <span class="ai-rec-val">Đề xuất: <strong>${escapeHtml(f.recommended_label)}</strong></span>
-          </div>
-          <div class="ai-finding-reason">${escapeHtml(f.reason)}</div>
-        </div>
+        ${bodyHtml}
       </label>
     `;
   }).join('');
@@ -2173,7 +2372,7 @@ function renderAiDiagnostic(data) {
     });
   });
 
-  if (footerEl) footerEl.style.display = 'flex';
+  if (footerEl) footerEl.style.display = actionableCount > 0 ? 'flex' : 'none';
   updateAiSelectedCounter();
 }
 
@@ -2197,7 +2396,7 @@ async function applyAiSmartRecommendations() {
     const res = await fetch('/api/tuning/ai_apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ finding_ids: ids })
+      body: JSON.stringify({ finding_ids: ids, profile: state.aiProfile })
     });
     const d = await res.json();
     if (d.error) throw new Error(d.error);
@@ -2207,9 +2406,14 @@ async function applyAiSmartRecommendations() {
       renderTuningView(d.status);
     }
     if (d.analysis) {
+      if (d.analysis.ai_profile) {
+        syncAiProfileButtons(d.analysis.ai_profile);
+      }
       state.aiAnalysis = d.analysis;
       state.selectedAiFindingIds.clear();
-      (d.analysis.findings || []).forEach(f => state.selectedAiFindingIds.add(f.id));
+      (d.analysis.findings || []).forEach(f => {
+        if (!isAdvisoryFinding(f)) state.selectedAiFindingIds.add(f.id);
+      });
       renderAiDiagnostic(d.analysis);
     }
 

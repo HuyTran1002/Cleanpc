@@ -112,11 +112,17 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
         elif path == "/api/duplicates/results":
             self._send_json({"groups": cleaner_core.duplicate_scanner.get_results()})
         elif path == "/api/tuning/status":
-            self._send_json(cleaner_core.get_system_tuning_status())
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            profile = (qs.get("profile") or [None])[0]
+            self._send_json(cleaner_core.get_system_tuning_status(ai_profile=profile))
         elif path == "/api/tuning/telemetry":
             self._send_json(cleaner_core.get_tuning_telemetry())
         elif path == "/api/tuning/ai_analyze":
-            self._send_json(cleaner_core.analyze_system_ai())
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            profile = (qs.get("profile") or [None])[0]
+            self._send_json(cleaner_core.analyze_system_ai(ai_profile=profile))
+        elif path == "/api/tuning/ping_dns":
+            self._send_json(cleaner_core.ping_dns_servers())
         elif path.startswith("/api/"):
             self._send_json({"error": "Endpoint not found"}, 404)
         else:
@@ -307,13 +313,18 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
             res = cleaner_core.toggle_igpu_offload_app(body.get("path", ""), bool(body.get("enabled")))
             self._send_json(res)
         elif path == "/api/tuning/optimize_all":
-            res = cleaner_core.apply_optimal_tuning_profile()
+            res = cleaner_core.apply_optimal_tuning_profile(ai_profile=body.get("profile"))
             self._send_json(res)
         elif path == "/api/tuning/ai_analyze":
-            res = cleaner_core.analyze_system_ai()
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            profile = body.get("profile") or (qs.get("profile") or [None])[0]
+            res = cleaner_core.analyze_system_ai(ai_profile=profile)
             self._send_json(res)
         elif path == "/api/tuning/ai_apply":
-            res = cleaner_core.apply_ai_recommendations(body.get("finding_ids"))
+            res = cleaner_core.apply_ai_recommendations(body.get("finding_ids"), ai_profile=body.get("profile"))
+            self._send_json(res)
+        elif path == "/api/tuning/apply_dns":
+            res = cleaner_core.apply_dns_preset(body.get("preset", "cloudflare"))
             self._send_json(res)
         elif path == "/api/tuning/restore":
             res = cleaner_core.restore_tuning_defaults()

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import glob
 import fnmatch
+import socket
 
 # Fix Windows console UTF-8 encoding
 if sys.platform == "win32":
@@ -1910,34 +1911,54 @@ DEFAULT_SETTINGS = {
     "empty_working_sets": True,
     "flush_modified": True,
     "skip_foreground": True,
-    "start_with_windows": False
+    "start_with_windows": False,
+    "ai_profile": "balanced",
 }
+
+_VALID_AI_PROFILES = ("balanced", "gaming", "cool_low_spec")
+_settings_lock = threading.RLock()
+
+
+def _resolve_ai_profile(ai_profile: str = None) -> str:
+    if ai_profile in _VALID_AI_PROFILES:
+        return ai_profile
+    saved = load_settings().get("ai_profile", "balanced")
+    return saved if saved in _VALID_AI_PROFILES else "balanced"
+
 
 def load_settings() -> dict:
     """Load settings from persistent JSON file."""
-    settings = dict(DEFAULT_SETTINGS)
-    try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    settings.update(data)
-    except Exception as e:
-        print(f"[Settings Warning] Error reading settings: {e}")
-    return settings
+    with _settings_lock:
+        settings = dict(DEFAULT_SETTINGS)
+        try:
+            if os.path.exists(CONFIG_FILE):
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        settings.update(data)
+        except Exception as e:
+            print(f"[Settings Warning] Error reading settings: {e}")
+        if settings.get("ai_profile") not in _VALID_AI_PROFILES:
+            settings["ai_profile"] = "balanced"
+        return settings
 
 def save_settings(new_settings: dict) -> bool:
     """Save settings dictionary to persistent JSON file."""
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        current = load_settings()
-        current.update(new_settings)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(current, f, indent=2, ensure_ascii=False)
-        return True
-    except Exception as e:
-        print(f"[Settings Warning] Error saving settings: {e}")
-        return False
+    with _settings_lock:
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            current = load_settings()
+            if isinstance(new_settings, dict):
+                sanitized = dict(new_settings)
+                if "ai_profile" in sanitized and sanitized["ai_profile"] not in _VALID_AI_PROFILES:
+                    sanitized["ai_profile"] = "balanced"
+                current.update(sanitized)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(current, f, indent=2, ensure_ascii=False)
+            return True
+        except Exception as e:
+            print(f"[Settings Warning] Error saving settings: {e}")
+            return False
 
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "CleanPCMaster"
@@ -2125,6 +2146,7 @@ class MemoryAutoCleanDaemon:
         self.clean_count = 0
         self.is_running = True
         self.lock = threading.Lock()
+        self._wake_event = threading.Event()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
@@ -2138,7 +2160,19 @@ class MemoryAutoCleanDaemon:
             pass
 
         while self.is_running:
-            time.sleep(self.interval_sec)
+            with self.lock:
+                enabled = self.enabled
+            if not enabled:
+                self._wake_event.wait()
+                self._wake_event.clear()
+                if not self.is_running:
+                    break
+                continue
+            self._wake_event.wait(timeout=3.0)
+            self._wake_event.clear()
+            if not self.is_running:
+                break
+
             with self.lock:
                 if not self.enabled:
                     continue
@@ -2225,7 +2259,12 @@ class MemoryAutoCleanDaemon:
                 "flush_modified": self.flush_modified,
                 "skip_foreground": self.skip_foreground
             })
+        self._wake_event.set()
         return self.get_config()
+
+    def stop(self):
+        self.is_running = False
+        self._wake_event.set()
 
 # Global memory daemon
 memory_daemon = MemoryAutoCleanDaemon()
@@ -2311,15 +2350,31 @@ class NvDrsClient:
         return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
 
     def __enter__(self):
-        if self._init() != 0:
-            raise RuntimeError("NvAPI_Initialize failed")
-        if self._create_session(ctypes.byref(self.session)) != 0:
-            raise RuntimeError("NvAPI_DRS_CreateSession failed")
-        if self._load_settings(self.session) != 0:
-            raise RuntimeError("NvAPI_DRS_LoadSettings failed")
-        if self._get_base_profile(self.session, ctypes.byref(self.profile)) != 0:
-            raise RuntimeError("NvAPI_DRS_GetBaseProfile failed")
-        return self
+        initialized = False
+        try:
+            if self._init() != 0:
+                raise RuntimeError("NvAPI_Initialize failed")
+            initialized = True
+            if self._create_session(ctypes.byref(self.session)) != 0:
+                raise RuntimeError("NvAPI_DRS_CreateSession failed")
+            if self._load_settings(self.session) != 0:
+                raise RuntimeError("NvAPI_DRS_LoadSettings failed")
+            if self._get_base_profile(self.session, ctypes.byref(self.profile)) != 0:
+                raise RuntimeError("NvAPI_DRS_GetBaseProfile failed")
+            return self
+        except Exception:
+            if self.session:
+                try:
+                    self._destroy_session(self.session)
+                except Exception:
+                    pass
+                self.session = ctypes.c_void_p()
+            if initialized:
+                try:
+                    self._unload()
+                except Exception:
+                    pass
+            raise
 
     def __exit__(self, exc_type, exc, tb):
         if self.session:
@@ -2381,8 +2436,10 @@ _POWER_SETTING_GUIDS = {
     "PERFBOOSTMODE": ("SUB_PROCESSOR", "be337238-0d82-4146-a960-4f3749d470c7"),
     "PROCFREQMAX": ("SUB_PROCESSOR", "75b0ae3f-bce0-45a7-8c89-c9611c25e100"),
     "PROCFREQMAX1": ("SUB_PROCESSOR", "75b0ae3f-bce0-45a7-8c89-c9611c25e101"),
+    "CPMINCORES": ("SUB_PROCESSOR", "0cc5b647-c1df-4637-891a-dec35c318583"),
     "ASPM": ("SUB_PCIEXPRESS", "ee12f906-d277-404b-b6da-e5fa1a576df5"),
     "INTEL_GFX": ("44f3beca-a7c0-460e-9df2-bb8b99e0cba6", "3619c3f2-afb2-4afc-b0e9-e7fef372de36"),
+    "WIFI_POWER": ("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a"),
 }
 
 _REG_PATHS = {
@@ -2395,12 +2452,17 @@ _REG_PATHS = {
     "uwp_bg": (False, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications"),
     "edge_policy": (True, r"SOFTWARE\Policies\Microsoft\Edge"),
     "chrome_policy": (True, r"SOFTWARE\Policies\Google\Chrome"),
+    "mmcss_sys": (True, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"),
+    "mmcss_games": (True, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"),
+    "prio_ctrl": (True, r"SYSTEM\CurrentControlSet\Control\PriorityControl"),
+    "delivery_opt": (True, r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"),
 }
 
 _TUNING_GROUPS = [
     {"id": "nvidia", "title": "Card Đồ Họa NVIDIA (Global Profile)", "subtitle": "Kiểm soát nguồn điện, FPS, Optimus và độ trễ ngay ở tầng driver NVAPI"},
     {"id": "power", "title": "CPU, PCIe & Intel iGPU Power Plan", "subtitle": "Tối ưu riêng cho lúc cắm sạc (mượt) và dùng pin (mát, bền pin)"},
     {"id": "windows", "title": "Windows Gaming & Tiết Kiệm Tài Nguyên Nền", "subtitle": "HAGS, Game Mode, VRR và tắt các tiến trình/hiệu ứng chạy ngầm"},
+    {"id": "network", "title": "Mạng Mạnh & Giảm Ping Game (Low Latency)", "subtitle": "Tối ưu TCP Stack, tắt Nagle/Network Throttling, chống nhảy ping Wi-Fi và đo DNS nhanh nhất"},
 ]
 
 
@@ -2509,9 +2571,9 @@ def _query_powercfg_all() -> dict:
 
 def _set_powercfg_pair(setting_key: str, ac=None, dc=None):
     sub, guid = _POWER_SETTING_GUIDS[setting_key]
-    if setting_key in ("PERFBOOSTMODE", "PROCFREQMAX", "PROCFREQMAX1"):
+    if setting_key in ("PERFBOOSTMODE", "PROCFREQMAX", "PROCFREQMAX1", "CPMINCORES"):
         try:
-            _run_powercfg(["-attributes", "SUB_PROCESSOR", guid, "-ATTRIB_HIDE"])
+            _run_powercfg(["-attributes", sub, guid, "-ATTRIB_HIDE"])
         except Exception:
             pass
     if ac is not None:
@@ -2519,6 +2581,260 @@ def _set_powercfg_pair(setting_key: str, ac=None, dc=None):
     if dc is not None:
         _run_powercfg(["/setdcvalueindex", "SCHEME_CURRENT", sub, guid, str(int(dc))])
     _run_powercfg(["/setactive", "SCHEME_CURRENT"])
+
+
+_TCPIP_IFACES_SUBKEY = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+
+
+def _is_valid_ip_value(val) -> bool:
+    if isinstance(val, (list, tuple)):
+        return any(_is_valid_ip_value(item) for item in val)
+    if isinstance(val, str):
+        s = val.strip()
+        return bool(s and s != "0.0.0.0" and "." in s)
+    return False
+
+
+def _get_active_tcpip_interfaces() -> list:
+    """Return GUID subkey names under Tcpip\\Parameters\\Interfaces with a valid active IP."""
+    import winreg
+    active = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _TCPIP_IFACES_SUBKEY, 0, winreg.KEY_READ) as root:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, idx)
+                    idx += 1
+                    with winreg.OpenKey(root, sub, 0, winreg.KEY_READ) as sk:
+                        has_ip = False
+                        for val_name in ("DhcpIPAddress", "IPAddress"):
+                            try:
+                                val, _ = winreg.QueryValueEx(sk, val_name)
+                                if _is_valid_ip_value(val):
+                                    has_ip = True
+                                    break
+                            except OSError:
+                                pass
+                        if has_ip:
+                            active.append(sub)
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return active
+
+
+def _read_nagle_disabled(ifaces: list) -> bool:
+    """Return True if all active interfaces have TcpAckFrequency=1 and TCPNoDelay=1."""
+    if not ifaces:
+        return False
+    import winreg
+    for iface in ifaces:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{_TCPIP_IFACES_SUBKEY}\\{iface}", 0, winreg.KEY_READ) as sk:
+                ack, _ = winreg.QueryValueEx(sk, "TcpAckFrequency")
+                nodelay, _ = winreg.QueryValueEx(sk, "TCPNoDelay")
+                if int(ack) != 1 or int(nodelay) != 1:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _set_nagle_disabled(ifaces: list, enable: bool):
+    """Enable or disable Nagle's algorithm across active TCP/IP interfaces."""
+    import winreg
+    for iface in ifaces:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{_TCPIP_IFACES_SUBKEY}\\{iface}", 0, winreg.KEY_SET_VALUE) as sk:
+            if enable:
+                winreg.SetValueEx(sk, "TcpAckFrequency", 0, winreg.REG_DWORD, 1)
+                winreg.SetValueEx(sk, "TCPNoDelay", 0, winreg.REG_DWORD, 1)
+            else:
+                for name in ("TcpAckFrequency", "TCPNoDelay"):
+                    try:
+                        winreg.DeleteValue(sk, name)
+                    except OSError:
+                        pass
+
+
+def _query_netsh_tcp() -> dict:
+    """Query global TCP stack parameters via netsh int tcp show global."""
+    info = {"available": False, "autotuninglevel": None, "rss": None, "ecncapability": None}
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+        res = subprocess.run(
+            ["netsh", "int", "tcp", "show", "global"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=flags,
+            timeout=4,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return info
+        for line in res.stdout.splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            kl = k.strip().lower()
+            vl = v.strip().lower()
+            if "auto-tuning" in kl or "autotuning" in kl:
+                info["autotuninglevel"] = vl
+            elif "receive-side scaling" in kl or kl == "rss":
+                info["rss"] = vl
+            elif "ecn" in kl:
+                info["ecncapability"] = vl
+        info["available"] = any(info[x] is not None for x in ("autotuninglevel", "rss", "ecncapability"))
+    except Exception:
+        pass
+    return info
+
+
+def _apply_netsh_tcp_optimal(enable: bool, overrides: dict = None):
+    """Configure netsh global TCP stack parameters for low-latency gaming or restore defaults."""
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+    params = dict(overrides) if overrides else {
+        "autotuninglevel": "normal",
+        "rss": "enabled",
+        "ecncapability": "disabled" if enable else "default",
+    }
+    args = ["netsh", "int", "tcp", "set", "global"]
+    for key in ("autotuninglevel", "rss", "ecncapability"):
+        val = params.get(key)
+        if val:
+            args.append(f"{key}={val}")
+    if len(args) <= 5:
+        return
+    res = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=flags,
+        timeout=5,
+    )
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or f"netsh failed ({res.returncode})").strip()
+        low = msg.lower()
+        if any(tok in low for tok in ("elevation", "administrator", "access is denied", "denied", "privilege")):
+            raise PermissionError(msg)
+        raise RuntimeError(msg)
+
+
+_DNS_PRESETS = {
+    "cloudflare": ("Cloudflare DNS", ("1.1.1.1", "1.0.0.1")),
+    "google": ("Google DNS", ("8.8.8.8", "8.8.4.4")),
+    "quad9": ("Quad9 DNS", ("9.9.9.9", "149.112.112.112")),
+}
+
+
+def ping_dns_servers() -> dict:
+    """Measure TCP/53 connect latency in parallel for Cloudflare, Google, and Quad9 DNS."""
+    def _probe(preset_id: str) -> dict:
+        name, ips = _DNS_PRESETS[preset_id]
+        primary_ip = ips[0]
+        samples = []
+        for _ in range(2):
+            sock = None
+            t0 = time.perf_counter()
+            try:
+                sock = socket.create_connection((primary_ip, 53), timeout=1.0)
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            except OSError:
+                pass
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        avg_ms = round(sum(samples) / len(samples), 1) if samples else None
+        return {
+            "id": preset_id,
+            "name": name,
+            "ip": primary_ip,
+            "secondary": ips[1],
+            "latency_ms": avg_ms,
+            "reachable": avg_ms is not None,
+        }
+
+    order = ["cloudflare", "google", "quad9"]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(_probe, order))
+
+    reachable = [s for s in results if s["reachable"]]
+    best = min(reachable, key=lambda s: s["latency_ms"]) if reachable else None
+    return {
+        "servers": results,
+        "best_id": best["id"] if best else None,
+        "best_name": best["name"] if best else None,
+        "best_ip": best["ip"] if best else None,
+        "best_ms": best["latency_ms"] if best else None,
+    }
+
+
+def apply_dns_preset(preset: str) -> dict:
+    """Apply DNS preset ('cloudflare', 'google', 'quad9', or 'auto') to active Up adapters."""
+    key = (preset or "").strip().lower()
+    if key != "auto" and key not in _DNS_PRESETS:
+        return {"success": False, "need_admin": False, "message": f"Preset DNS không hợp lệ: {preset}"}
+
+    if key == "auto":
+        dns_action = "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses"
+        done_msg = "Đã khôi phục DNS tự động (DHCP) và xóa bộ nhớ đệm DNS."
+    else:
+        name, ips = _DNS_PRESETS[key]
+        dns_action = f"Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('{ips[0]}','{ips[1]}')"
+        done_msg = f"Đã đổi DNS sang {name} ({ips[0]} / {ips[1]}) và xóa DNS Cache!"
+
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$adapters = @(Get-NetAdapter | Where-Object { "
+        "$_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback|Virtual|Hyper-V|WSL|TAP|VPN|Bluetooth' "
+        "}); "
+        "if ($adapters.Count -eq 0) { "
+        "$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback' }) "
+        "}; "
+        "if ($adapters.Count -eq 0) { throw 'NO_ACTIVE_ADAPTER' }; "
+        "$applied = 0; $lastErr = ''; "
+        "foreach ($a in $adapters) { "
+        f"try {{ {dns_action}; $applied++ }} catch {{ $lastErr = $_.Exception.Message }} "
+        "}; "
+        "if ($applied -eq 0) { if ($lastErr) { throw $lastErr } else { throw 'DNS_APPLY_FAILED' } }; "
+        "ipconfig /flushdns | Out-Null"
+    )
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=10,
+            creationflags=flags,
+            startupinfo=startupinfo,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            low = err.lower()
+            need_adm = (not is_admin()) or ("access" in low and "denied" in low) or "permission" in low or "elevation" in low
+            if "no_active_adapter" in low:
+                return {"success": False, "need_admin": False, "message": "Không tìm thấy kết nối mạng đang hoạt động."}
+            return {
+                "success": False,
+                "need_admin": need_adm,
+                "message": "Đổi DNS hệ thống yêu cầu quyền Administrator." if need_adm else f"Không thể đổi DNS: {err}",
+            }
+        return {"success": True, "need_admin": False, "preset": key, "message": done_msg}
+    except Exception as e:
+        return {"success": False, "need_admin": not is_admin(), "message": str(e)}
 
 
 _SAFE_IGPU_OFFLOAD_EXES = {
@@ -2850,6 +3166,37 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
     has_igpu = bool((display_mux or {}).get("has_igpu"))
     dgpu_only = bool((display_mux or {}).get("dgpu_only_active"))
 
+    total_ram_gb = 0.0
+    try:
+        total_ram_gb = round(get_memory_status()["total_bytes"] / (1024**3), 1)
+    except Exception:
+        pass
+
+    if (telemetry or {}).get("available") and (telemetry or {}).get("name"):
+        primary_gpu_name = telemetry["name"]
+    else:
+        primary_gpu_name = (display_mux or {}).get("active_gpu") or (display_mux or {}).get("igpu_name") or "Generic GPU"
+
+    low_pgpu = primary_gpu_name.lower()
+    if any(k in low_pgpu for k in ("nvidia", "geforce", "rtx", "gtx", "quadro")):
+        gpu_vendor = "NVIDIA"
+    elif "amd" in low_pgpu or "radeon" in low_pgpu:
+        gpu_vendor = "AMD"
+    elif any(k in low_pgpu for k in ("intel", "uhd", "iris", "arc")):
+        gpu_vendor = "Intel"
+    else:
+        gpu_vendor = "Generic"
+
+    is_low_spec = bool(total_ram_gb <= 8.5 or logical_cores <= 4)
+    if is_low_spec:
+        hardware_tier = "low_spec"
+    elif is_high_perf_laptop:
+        hardware_tier = "gaming_laptop"
+    elif is_laptop:
+        hardware_tier = "office_laptop"
+    else:
+        hardware_tier = "desktop"
+
     if not is_laptop:
         form_factor_label = "Desktop PC (Máy bàn)"
     elif is_high_perf_laptop:
@@ -2874,6 +3221,11 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
         "cpu_vendor": cpu_vendor,
         "cpu_base_mhz": cpu_base_mhz,
         "logical_cores": logical_cores,
+        "total_ram_gb": total_ram_gb,
+        "gpu_vendor": gpu_vendor,
+        "primary_gpu_name": primary_gpu_name,
+        "is_low_spec": is_low_spec,
+        "hardware_tier": hardware_tier,
         "is_laptop": is_laptop,
         "ac_plugged": ac_plugged,
         "is_high_perf_laptop": is_high_perf_laptop,
@@ -2948,6 +3300,7 @@ def _get_nvidia_telemetry() -> dict:
         "clock_mhz": None,
         "mem_clock_mhz": None,
         "util_pct": None,
+        "mem_used_mb": None,
     }
     if not _nvidia_smi_path:
         return info
@@ -2955,7 +3308,7 @@ def _get_nvidia_telemetry() -> dict:
         res = subprocess.run(
             [
                 _nvidia_smi_path,
-                "--query-gpu=name,pstate,temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu",
+                "--query-gpu=name,pstate,temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu,memory.used",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -2983,63 +3336,141 @@ def _get_nvidia_telemetry() -> dict:
                     "clock_mhz": _num(parts[4]),
                     "mem_clock_mhz": _num(parts[5]),
                     "util_pct": _num(parts[6]) if len(parts) >= 7 else None,
+                    "mem_used_mb": _num(parts[7]) if len(parts) >= 8 else None,
                 })
     except Exception:
         pass
     return info
 
 
+_nvdrs_lock = threading.Lock()
+_backup_lock = threading.Lock()
+
+
 def _read_nvdrs_raw(sids: list) -> tuple:
     """Read current NVDRS DWORDs in one session. Returns (available_bool, dict_of_sid_to_entry)."""
-    try:
-        with NvDrsClient() as drs:
-            return True, {sid: drs.get_dword(sid) for sid in sids}
-    except Exception:
-        return False, {}
+    with _nvdrs_lock:
+        try:
+            with NvDrsClient() as drs:
+                return True, {sid: drs.get_dword(sid) for sid in sids}
+        except Exception:
+            return False, {}
 
 
 def _write_nvdrs_updates(updates: dict):
     """Apply {sid: value_or_none} via NVAPI DRS and save nvdrsdb."""
-    with NvDrsClient() as drs:
-        for sid, val in updates.items():
-            if val is None:
-                drs.delete_setting(sid)
-            else:
-                drs.set_dword(sid, int(val))
-        drs.save()
+    with _nvdrs_lock:
+        with NvDrsClient() as drs:
+            for sid, val in updates.items():
+                if val is None:
+                    drs.delete_setting(sid)
+                else:
+                    drs.set_dword(sid, int(val))
+            drs.save()
+
+
+def _capture_nagle_backup() -> dict:
+    import winreg
+    nagle_backup = {}
+    for iface in _get_active_tcpip_interfaces():
+        entry = {}
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{_TCPIP_IFACES_SUBKEY}\\{iface}", 0, winreg.KEY_READ) as sk:
+                for vn in ("TcpAckFrequency", "TCPNoDelay"):
+                    try:
+                        val, _ = winreg.QueryValueEx(sk, vn)
+                        entry[vn] = int(val)
+                    except OSError:
+                        entry[vn] = None
+        except OSError:
+            pass
+        nagle_backup[iface] = entry
+    return nagle_backup
 
 
 def _ensure_tuning_backup():
-    """Capture original system & NVIDIA settings once before CleanPC Master modifies them."""
-    if os.path.exists(TUNING_BACKUP_FILE):
-        return
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    power = _query_powercfg_all()["values"]
-    nv_ok, nv_raw = _read_nvdrs_raw(list(_NVIDIA_PROFILE_KEYS.values()))
-    apps = _discover_offload_apps()
-    app_backup = {app["path"]: _reg_read("gpu_pref", app["path"], None) for app in apps}
-    backup = {
-        "timestamp": datetime.datetime.now().isoformat(),
-        "power": power,
-        "nvidia_available": nv_ok,
-        "nvidia": {hex(sid): entry for sid, entry in nv_raw.items()},
-        "registry": {
-            "HwSchMode": _reg_read("gfx_drivers", "HwSchMode", None),
-            "AutoGameModeEnabled": _reg_read("game_bar", "AutoGameModeEnabled", None),
-            "AllowAutoGameMode": _reg_read("game_bar", "AllowAutoGameMode", None),
-            "GameDVR_Enabled": _reg_read("game_cfg", "GameDVR_Enabled", None),
-            "AppCaptureEnabled": _reg_read("game_dvr", "AppCaptureEnabled", None),
-            "DirectXUserGlobal": _reg_read("gpu_pref", "DirectXUserGlobalSettings", None),
-            "EnableTransparency": _reg_read("personalize", "EnableTransparency", None),
-            "UwpGlobalUserDisabled": _reg_read("uwp_bg", "GlobalUserDisabled", None),
-            "EdgeBackgroundModeEnabled": _reg_read("edge_policy", "BackgroundModeEnabled", None),
-            "EdgeStartupBoostEnabled": _reg_read("edge_policy", "StartupBoostEnabled", None),
-            "ChromeBackgroundMode": _reg_read("chrome_policy", "BackgroundModeEnabled", None),
-            "AppGpuPreferences": app_backup,
-        },
-    }
-    with open(TUNING_BACKUP_FILE, "w", encoding="utf-8") as f:
-        json.dump(backup, f, indent=2, ensure_ascii=False)
+    """Capture original system & NVIDIA settings once (and backfill missing v2 keys on upgrade)."""
+    with _backup_lock:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        if os.path.exists(TUNING_BACKUP_FILE):
+            try:
+                with open(TUNING_BACKUP_FILE, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+                if isinstance(existing, dict):
+                    reg = existing.setdefault("registry", {})
+                    v2_reg_defaults = {
+                        "NetworkThrottlingIndex": _reg_read("mmcss_sys", "NetworkThrottlingIndex", None),
+                        "SystemResponsiveness": _reg_read("mmcss_sys", "SystemResponsiveness", None),
+                        "MmcssGpuPriority": _reg_read("mmcss_games", "GPU Priority", None),
+                        "MmcssPriority": _reg_read("mmcss_games", "Priority", None),
+                        "MmcssSchedulingCategory": _reg_read("mmcss_games", "Scheduling Category", None),
+                        "MmcssSfioPriority": _reg_read("mmcss_games", "SFIO Priority", None),
+                        "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
+                        "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
+                    }
+                    changed = False
+                    for rk, rv in v2_reg_defaults.items():
+                        if rk not in reg:
+                            reg[rk] = rv
+                            changed = True
+                    if "nagle" not in existing:
+                        existing["nagle"] = _capture_nagle_backup()
+                        changed = True
+                    if "netsh_tcp" not in existing:
+                        existing["netsh_tcp"] = _query_netsh_tcp()
+                        changed = True
+                    pwr = existing.setdefault("power", {})
+                    if "CPMINCORES" not in pwr or "WIFI_POWER" not in pwr:
+                        cur_pwr = _query_powercfg_all()["values"]
+                        for pk in ("CPMINCORES", "WIFI_POWER"):
+                            if pk not in pwr and pk in cur_pwr:
+                                pwr[pk] = cur_pwr[pk]
+                                changed = True
+                    if changed:
+                        with open(TUNING_BACKUP_FILE, "w", encoding="utf-8") as f:
+                            json.dump(existing, f, indent=2, ensure_ascii=False)
+                return
+            except Exception:
+                pass
+
+        power = _query_powercfg_all()["values"]
+        nv_ok, nv_raw = _read_nvdrs_raw(list(_NVIDIA_PROFILE_KEYS.values()))
+        apps = _discover_offload_apps()
+        app_backup = {app["path"]: _reg_read("gpu_pref", app["path"], None) for app in apps}
+        nagle_backup = _capture_nagle_backup()
+
+        backup = {
+            "timestamp": datetime.datetime.now().isoformat(),
+            "power": power,
+            "nvidia_available": nv_ok,
+            "nvidia": {hex(sid): entry for sid, entry in nv_raw.items()},
+            "nagle": nagle_backup,
+            "netsh_tcp": _query_netsh_tcp(),
+            "registry": {
+                "HwSchMode": _reg_read("gfx_drivers", "HwSchMode", None),
+                "AutoGameModeEnabled": _reg_read("game_bar", "AutoGameModeEnabled", None),
+                "AllowAutoGameMode": _reg_read("game_bar", "AllowAutoGameMode", None),
+                "GameDVR_Enabled": _reg_read("game_cfg", "GameDVR_Enabled", None),
+                "AppCaptureEnabled": _reg_read("game_dvr", "AppCaptureEnabled", None),
+                "DirectXUserGlobal": _reg_read("gpu_pref", "DirectXUserGlobalSettings", None),
+                "EnableTransparency": _reg_read("personalize", "EnableTransparency", None),
+                "UwpGlobalUserDisabled": _reg_read("uwp_bg", "GlobalUserDisabled", None),
+                "EdgeBackgroundModeEnabled": _reg_read("edge_policy", "BackgroundModeEnabled", None),
+                "EdgeStartupBoostEnabled": _reg_read("edge_policy", "StartupBoostEnabled", None),
+                "ChromeBackgroundMode": _reg_read("chrome_policy", "BackgroundModeEnabled", None),
+                "NetworkThrottlingIndex": _reg_read("mmcss_sys", "NetworkThrottlingIndex", None),
+                "SystemResponsiveness": _reg_read("mmcss_sys", "SystemResponsiveness", None),
+                "MmcssGpuPriority": _reg_read("mmcss_games", "GPU Priority", None),
+                "MmcssPriority": _reg_read("mmcss_games", "Priority", None),
+                "MmcssSchedulingCategory": _reg_read("mmcss_games", "Scheduling Category", None),
+                "MmcssSfioPriority": _reg_read("mmcss_games", "SFIO Priority", None),
+                "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
+                "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
+                "AppGpuPreferences": app_backup,
+            },
+        }
+        with open(TUNING_BACKUP_FILE, "w", encoding="utf-8") as f:
+            json.dump(backup, f, indent=2, ensure_ascii=False)
 
 
 def _apply_setting_action(setting_id: str, value) -> dict:
@@ -3074,6 +3505,8 @@ def _apply_setting_action(setting_id: str, value) -> dict:
         _set_powercfg_pair("PERFBOOSTMODE", dc=(0 if bool(value) else 4))
     elif setting_id == "cpu_max_dc":
         _set_powercfg_pair("PROCTHROTTLEMAX", dc=int(value))
+    elif setting_id == "cpu_core_parking":
+        _set_powercfg_pair("CPMINCORES", ac=(100 if bool(value) else 5))
     elif setting_id == "pcie_aspm":
         if bool(value):
             _set_powercfg_pair("ASPM", ac=0, dc=2)
@@ -3109,28 +3542,69 @@ def _apply_setting_action(setting_id: str, value) -> dict:
         _reg_write_dword("edge_policy", "BackgroundModeEnabled", val)
         _reg_write_dword("edge_policy", "StartupBoostEnabled", val)
         _reg_write_dword("chrome_policy", "BackgroundModeEnabled", val)
+    elif setting_id == "win_mmcss_games":
+        if bool(value):
+            _reg_write_dword("mmcss_games", "GPU Priority", 8)
+            _reg_write_dword("mmcss_games", "Priority", 6)
+            _reg_write_str("mmcss_games", "Scheduling Category", "High")
+            _reg_write_str("mmcss_games", "SFIO Priority", "High")
+        else:
+            _reg_write_dword("mmcss_games", "GPU Priority", 2)
+            _reg_write_dword("mmcss_games", "Priority", 2)
+            _reg_write_str("mmcss_games", "Scheduling Category", "Medium")
+            _reg_write_str("mmcss_games", "SFIO Priority", "Normal")
+    elif setting_id == "win_priority_sep":
+        _reg_write_dword("prio_ctrl", "Win32PrioritySeparation", 0x26 if bool(value) else 2)
+
+    # Network & Low-Latency Gaming
+    elif setting_id == "net_throttling":
+        if bool(value):
+            _reg_write_dword("mmcss_sys", "NetworkThrottlingIndex", 0xFFFFFFFF)
+            _reg_write_dword("mmcss_sys", "SystemResponsiveness", 10)
+        else:
+            _reg_write_dword("mmcss_sys", "NetworkThrottlingIndex", 10)
+            _reg_write_dword("mmcss_sys", "SystemResponsiveness", 20)
+    elif setting_id == "net_nagle":
+        ifaces = _get_active_tcpip_interfaces()
+        if not ifaces:
+            raise RuntimeError("Không tìm thấy card mạng đang hoạt động.")
+        _set_nagle_disabled(ifaces, bool(value))
+    elif setting_id == "net_tcp_stack":
+        _apply_netsh_tcp_optimal(bool(value))
+    elif setting_id == "net_wifi_power":
+        _set_powercfg_pair("WIFI_POWER", ac=(0 if bool(value) else 2))
+    elif setting_id == "net_delivery_opt":
+        if bool(value):
+            _reg_write_dword("delivery_opt", "DODownloadMode", 0)
+        else:
+            _reg_delete_value("delivery_opt", "DODownloadMode")
     else:
         raise ValueError(f"Unknown tuning setting: {setting_id}")
 
     return {"requires_reboot": requires_reboot}
 
 
-def get_system_tuning_status() -> dict:
-    """Inspect live NVIDIA telemetry, power plan, Windows registry states, and iGPU app routing."""
+def get_system_tuning_status(ai_profile: str = None) -> dict:
+    """Inspect live NVIDIA telemetry, power plan, Windows registry states, network stack, and iGPU app routing."""
+    resolved_profile = _resolve_ai_profile(ai_profile)
     admin = is_admin()
     display_mux = _get_display_mux_info()
     refresh_hz = _get_display_refresh_hz()
     rec_fps = _recommended_max_fps(refresh_hz)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_tele = pool.submit(_get_nvidia_telemetry)
         f_pwr = pool.submit(_query_powercfg_all)
         f_nv = pool.submit(_read_nvdrs_raw, list(_NVIDIA_PROFILE_KEYS.values()))
         f_apps = pool.submit(_discover_offload_apps)
+        f_tcp = pool.submit(_query_netsh_tcp)
+        f_ifaces = pool.submit(_get_active_tcpip_interfaces)
         telemetry = f_tele.result()
         pwr = f_pwr.result()
         nv_ok, nv_raw = f_nv.result()
         discovered_apps = f_apps.result()
+        netsh_tcp = f_tcp.result()
+        active_ifaces = f_ifaces.result()
 
     hw = _get_hardware_profile(telemetry, display_mux)
     pvals = pwr["values"]
@@ -3143,7 +3617,14 @@ def get_system_tuning_status() -> dict:
     hz_label = f"{refresh_hz}Hz" if refresh_hz else "tối đa"
     dgpu_label = telemetry["name"] if telemetry.get("available") else "card đồ họa rời"
     igpu_label = display_mux["igpu_name"] or display_mux["igpu_short"] or "iGPU"
+
     rec_freq_cap = hw["recommended_freq_cap"]
+    if resolved_profile == "gaming":
+        rec_freq_cap = 0
+    elif resolved_profile == "cool_low_spec" and hw["is_high_perf_laptop"]:
+        rec_freq_cap = min(rec_freq_cap or 3500, 3500)
+
+    rec_low_latency = (resolved_profile == "gaming") and bool(hw["has_nvidia"])
     rec_hags = hw["recommended_hags"]
     rec_boost_dc = hw["recommended_boost_dc"]
     rec_max_dc = hw["recommended_max_dc"]
@@ -3159,12 +3640,37 @@ def get_system_tuning_status() -> dict:
     edge_boost = _reg_read("edge_policy", "StartupBoostEnabled", 1)
     chrome_bg = _reg_read("chrome_policy", "BackgroundModeEnabled", 1)
 
+    mmcss_gpu = _reg_read("mmcss_games", "GPU Priority", None)
+    mmcss_prio = _reg_read("mmcss_games", "Priority", None)
+    mmcss_sched = str(_reg_read("mmcss_games", "Scheduling Category", "") or "")
+    mmcss_sfio = str(_reg_read("mmcss_games", "SFIO Priority", "") or "")
+    mmcss_optimal = (
+        mmcss_gpu == 8
+        and mmcss_prio == 6
+        and mmcss_sched.lower() == "high"
+        and mmcss_sfio.lower() == "high"
+    )
+    prio_sep_val = _reg_read("prio_ctrl", "Win32PrioritySeparation", 2)
+
+    net_throt_val = _reg_read("mmcss_sys", "NetworkThrottlingIndex", 10)
+    sys_resp_val = _reg_read("mmcss_sys", "SystemResponsiveness", 20)
+    net_throt_optimal = (net_throt_val == 0xFFFFFFFF and sys_resp_val == 10)
+    nagle_off = _read_nagle_disabled(active_ifaces)
+    tcp_stack_optimal = (
+        netsh_tcp.get("autotuninglevel") == "normal"
+        and netsh_tcp.get("rss") == "enabled"
+        and netsh_tcp.get("ecncapability") == "disabled"
+    )
+    do_mode_val = _reg_read("delivery_opt", "DODownloadMode", None)
+
     p_boost_ac = pvals["PERFBOOSTMODE"]["ac"]
     p_boost_dc = pvals["PERFBOOSTMODE"]["dc"]
     p_freq_cap = pvals["PROCFREQMAX1"]["ac"] if pvals["PROCFREQMAX1"]["ac"] is not None else pvals["PROCFREQMAX"]["ac"]
     p_max_dc = pvals["PROCTHROTTLEMAX"]["dc"]
+    p_core_parking_ac = pvals["CPMINCORES"]["ac"]
     p_aspm = pvals["ASPM"]
     p_igpu = pvals["INTEL_GFX"]
+    p_wifi_ac = pvals["WIFI_POWER"]["ac"]
 
     if rec_freq_cap > 0:
         freq_cap_desc = (
@@ -3249,9 +3755,13 @@ def get_system_tuning_status() -> dict:
         {
             "id": "nv_low_latency", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": nv_ok,
             "label": "NVIDIA Low Latency Mode (Giảm độ trễ chuột/phím)",
-            "desc": "Tắt để giữ hàng đợi frame tiêu chuẩn, giảm tải đồng bộ cho CPU giúp hạ nhiệt khi chơi FPS cao.",
-            "current": _nv_val(0x007BA09E, 0) == 1, "optimal": False,
-            "is_optimal": nv_ok and _nv_val(0x007BA09E, 0) == 0,
+            "desc": (
+                "Chế độ Gaming: Bật Low Latency Mode giúp giảm hàng đợi render xuống mức tối thiểu cho game FPS/Esports."
+                if rec_low_latency
+                else "Tắt để giữ hàng đợi frame tiêu chuẩn, giảm tải đồng bộ cho CPU giúp hạ nhiệt khi chơi FPS cao."
+            ),
+            "current": _nv_val(0x007BA09E, 0) == 1, "optimal": rec_low_latency,
+            "is_optimal": nv_ok and ((_nv_val(0x007BA09E, 0) == 1) if rec_low_latency else (_nv_val(0x007BA09E, 0) == 0)),
         },
         {
             "id": "nv_tex_quality", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
@@ -3342,6 +3852,13 @@ def get_system_tuning_status() -> dict:
             ],
         },
         {
+            "id": "cpu_core_parking", "group": "power", "type": "toggle", "requires_admin": True, "available": p_core_parking_ac is not None,
+            "label": "Tắt ngủ đông nhân CPU khi cắm sạc (Disable Core Parking AC)",
+            "desc": "Giữ 100% số nhân CPU luôn sẵn sàng khi cắm sạc để giảm khựng khung hình (1% Low FPS) và tối ưu phản hồi tức thì.",
+            "current": p_core_parking_ac == 100, "optimal": True,
+            "is_optimal": p_core_parking_ac == 100,
+        },
+        {
             "id": "pcie_aspm", "group": "power", "type": "toggle", "requires_admin": True, "available": p_aspm["ac"] is not None,
             "label": "PCIe Link State Power Management (AC Off / Pin Max Savings)",
             "desc": f"Tắt ASPM khi cắm sạc để SSD NVMe & {dgpu_label} đạt băng thông tối đa; bật Max Power Savings khi dùng pin.",
@@ -3412,6 +3929,57 @@ def get_system_tuning_status() -> dict:
             "current": edge_bg == 0 and edge_boost == 0 and chrome_bg == 0, "optimal": True,
             "is_optimal": edge_bg == 0 and edge_boost == 0 and chrome_bg == 0,
         },
+        {
+            "id": "win_mmcss_games", "group": "windows", "type": "toggle", "requires_admin": True, "available": True,
+            "label": "Ưu tiên lập lịch CPU/GPU cho Game (MMCSS Games High)",
+            "desc": "Đặt GPU Priority=8, Priority=6 và Scheduling Category=High giúp tiến trình game được ưu tiên xử lý trước các tác vụ nền.",
+            "current": mmcss_optimal, "optimal": True,
+            "is_optimal": mmcss_optimal,
+        },
+        {
+            "id": "win_priority_sep", "group": "windows", "type": "toggle", "requires_admin": True, "available": True,
+            "label": "Tối ưu phản hồi cửa sổ đang chơi (Win32PrioritySeparation 0x26)",
+            "desc": "Chia lát cắt CPU ngắn và ưu tiên cao cho ứng dụng/game ở tiền cảnh (Foreground), giảm stutter và input lag.",
+            "current": prio_sep_val == 0x26, "optimal": True,
+            "is_optimal": prio_sep_val == 0x26,
+        },
+
+        # Group: network
+        {
+            "id": "net_throttling", "group": "network", "type": "toggle", "requires_admin": True, "available": True,
+            "label": "Tắt giới hạn băng thông đa phương tiện Windows (Network Throttling)",
+            "desc": "Đặt NetworkThrottlingIndex=0xFFFFFFFF và SystemResponsiveness=10 để Windows không bóp gói tin game khi đang tải hoặc nghe nhạc.",
+            "current": net_throt_optimal, "optimal": True,
+            "is_optimal": net_throt_optimal,
+        },
+        {
+            "id": "net_nagle", "group": "network", "type": "toggle", "requires_admin": True, "available": bool(active_ifaces),
+            "label": "Tắt thuật toán gộp gói Nagle (Giảm Ping & Packet Delay)",
+            "desc": "Bật TcpAckFrequency=1 & TCPNoDelay=1 trên card mạng đang kết nối để gửi gói tin game ngay lập tức không chờ gom gói.",
+            "current": nagle_off, "optimal": True,
+            "is_optimal": bool(active_ifaces) and nagle_off,
+        },
+        {
+            "id": "net_tcp_stack", "group": "network", "type": "toggle", "requires_admin": True, "available": bool(netsh_tcp.get("available")),
+            "label": "Tối ưu Windows TCP Stack (AutoTuning Normal, RSS On, ECN Off)",
+            "desc": "Bật Receive-Side Scaling đa nhân, giữ AutoTuning Normal và tắt ECN gây nghẽn ở một số router gia đình.",
+            "current": tcp_stack_optimal, "optimal": True,
+            "is_optimal": bool(netsh_tcp.get("available")) and tcp_stack_optimal,
+        },
+        {
+            "id": "net_wifi_power", "group": "network", "type": "toggle", "requires_admin": True, "available": p_wifi_ac is not None,
+            "label": "Chống nhảy Ping Wi-Fi khi cắm sạc (Wi-Fi Power Saving AC Off)",
+            "desc": "Đặt bộ thu phát Wi-Fi ở chế độ Maximum Performance khi cắm sạc để tránh spike ping đột ngột.",
+            "current": p_wifi_ac == 0, "optimal": True,
+            "is_optimal": p_wifi_ac == 0,
+        },
+        {
+            "id": "net_delivery_opt", "group": "network", "type": "toggle", "requires_admin": True, "available": True,
+            "label": "Tắt chia sẻ băng thông P2P Windows Update (Delivery Optimization)",
+            "desc": "Ngăn Windows tự động dùng băng thông mạng để upload bản cập nhật cho máy khác, giữ đường truyền ổn định khi chơi game.",
+            "current": do_mode_val == 0, "optimal": True,
+            "is_optimal": do_mode_val == 0,
+        },
     ]
 
     apps = discovered_apps if hw["can_offload_igpu"] else []
@@ -3421,6 +3989,7 @@ def get_system_tuning_status() -> dict:
     score_pct = int(round((optimal_count / total_count) * 100)) if total_count else 100
 
     return {
+        "ai_profile": resolved_profile,
         "is_admin": admin,
         "has_backup": os.path.exists(TUNING_BACKUP_FILE),
         "hardware_profile": hw,
@@ -3443,8 +4012,8 @@ def get_system_tuning_status() -> dict:
 
 def apply_system_tuning_setting(setting_id: str, value) -> dict:
     """Apply a single performance/GPU setting change after backing up original defaults."""
-    _ensure_tuning_backup()
     try:
+        _ensure_tuning_backup()
         meta = _apply_setting_action(setting_id, value)
         msg = "Đã cập nhật thiết lập."
         if meta.get("requires_reboot"):
@@ -3467,8 +4036,8 @@ def toggle_igpu_offload_app(exe_path: str, enabled: bool) -> dict:
     """Toggle Windows UserGpuPreferences iGPU Power Saving (GpuPreference=1) for a specific app."""
     if not exe_path:
         return {"success": False, "error": "Thiếu đường dẫn ứng dụng."}
-    _ensure_tuning_backup()
     try:
+        _ensure_tuning_backup()
         igpu_short = _get_display_mux_info().get("igpu_short", "iGPU")
         if enabled:
             _reg_write_str("gpu_pref", exe_path, "GpuPreference=1;")
@@ -3483,9 +4052,9 @@ def toggle_igpu_offload_app(exe_path: str, enabled: bool) -> dict:
         return {"success": False, "error": str(e)}
 
 
-def apply_optimal_tuning_profile() -> dict:
+def apply_optimal_tuning_profile(ai_profile: str = None) -> dict:
     """Apply all dynamic hardware-adaptive AI optimizations in one click."""
-    return apply_ai_recommendations()
+    return apply_ai_recommendations(ai_profile=ai_profile)
 
 
 def _scan_game_gpu_findings(dgpu_label: str, display_mux: dict) -> list:
@@ -3649,11 +4218,15 @@ def _fast_estimate_user_temp_junk(cat: dict, time_budget_sec: float = 1.2) -> di
     }
 
 
-def analyze_system_ai() -> dict:
+def analyze_system_ai(ai_profile: str = None) -> dict:
     """AI-assisted hardware profiling & diagnostic scanner returning actionable optimization findings."""
+    if ai_profile in _VALID_AI_PROFILES:
+        save_settings({"ai_profile": ai_profile})
+    resolved_profile = _resolve_ai_profile(ai_profile)
+
     user_temp_cat = next((c for c in JUNK_CATEGORIES if c["id"] == "user_temp"), None)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_tuning = pool.submit(get_system_tuning_status)
+        f_tuning = pool.submit(get_system_tuning_status, resolved_profile)
         f_temp = pool.submit(_fast_estimate_user_temp_junk, user_temp_cat)
         tuning = f_tuning.result()
         temp_scan = f_temp.result()
@@ -3666,7 +4239,7 @@ def analyze_system_ai() -> dict:
     deletable_temp_bytes = temp_scan["deletable_bytes"]
     deletable_temp_files = temp_scan["deletable_files"]
 
-    dgpu_label = telemetry["name"] if telemetry.get("available") else "Card đồ họa rời"
+    dgpu_label = telemetry["name"] if telemetry.get("available") else hw.get("primary_gpu_name", "Card đồ họa")
     igpu_short = display_mux.get("igpu_short", "iGPU")
 
     findings = []
@@ -3674,8 +4247,12 @@ def analyze_system_ai() -> dict:
         "nvidia": "Card Đồ Họa NVIDIA",
         "power": "CPU & Nguồn Điện",
         "windows": "Windows & Tài Nguyên Nền",
+        "network": "Mạng & Ping Game",
     }
-    high_priority_ids = {"cpu_freq_cap", "nv_optimus", "win_hags", "nv_power_mode", "cpu_boost_ac"}
+    high_priority_ids = {
+        "cpu_freq_cap", "nv_optimus", "win_hags", "nv_power_mode",
+        "cpu_boost_ac", "net_throttling", "net_nagle", "win_mmcss_games", "cpu_core_parking",
+    }
 
     # 1. Scan all tuning settings
     for s in tuning["settings"]:
@@ -3756,6 +4333,56 @@ def analyze_system_ai() -> dict:
             "requires_admin": False,
         })
 
+    # 6. Auto-Clean RAM Daemon recommendation for low-spec PCs or cool_low_spec profile
+    daemon_enabled = bool(memory_daemon.get_config().get("enabled"))
+    if (hw.get("is_low_spec") or resolved_profile == "cool_low_spec") and not daemon_enabled:
+        findings.append({
+            "id": "action:enable_ram_daemon",
+            "action_type": "enable_ram_daemon",
+            "severity": "high" if hw.get("is_low_spec") else "medium",
+            "category": "Bộ nhớ RAM & Cache",
+            "title": "Chưa bật Tự động dọn RAM ngầm (Auto-Clean Daemon 75%)",
+            "current_label": "Đang Tắt",
+            "recommended_label": "Bật tự động dọn RAM khi vượt 75%",
+            "reason": "Với máy cấu hình thấp hoặc chế độ Siêu Mát & Tiết Kiệm RAM, bật daemon tự dọn RAM ở ngưỡng 75% giúp chống tràn RAM và giật lag.",
+            "requires_admin": False,
+        })
+
+    # 7. GPU Thermal & Idle-P0 advisory diagnostics
+    if telemetry.get("available") and telemetry.get("temp_c") is not None and telemetry["temp_c"] >= 80:
+        findings.append({
+            "id": "info:gpu_thermal_high",
+            "action_type": "advisory",
+            "severity": "high",
+            "category": "Cảnh báo Nhiệt độ GPU",
+            "title": f"Nhiệt độ GPU đang cao ({telemetry['temp_c']:.0f}°C)",
+            "current_label": f"{telemetry['temp_c']:.0f}°C",
+            "recommended_label": "Dưới 80°C (Kiểm tra tản nhiệt / dùng profile Siêu Mát)",
+            "reason": "GPU đang chạm ngưỡng nhiệt cao (>=80°C), có thể gây giảm xung (thermal throttling). Hãy vệ sinh khe gió, kê cao máy hoặc chọn chế độ Siêu Mát.",
+            "requires_admin": False,
+        })
+
+    if (
+        telemetry.get("available")
+        and telemetry.get("util_pct") is not None
+        and telemetry["util_pct"] < 10
+        and telemetry.get("clock_mhz")
+        and telemetry["clock_mhz"] > 1000
+        and (telemetry.get("mem_used_mb") or 0) >= 150
+        and (telemetry.get("temp_c") is None or telemetry["temp_c"] >= 50)
+    ):
+        findings.append({
+            "id": "info:gpu_idle_p0",
+            "action_type": "advisory",
+            "severity": "medium",
+            "category": "Trạng thái nguồn GPU",
+            "title": f"GPU đang kẹt xung cao khi nhàn rỗi ({telemetry['clock_mhz']:.0f} MHz @ {telemetry['util_pct']:.0f}%)",
+            "current_label": f"{telemetry['clock_mhz']:.0f} MHz ({telemetry.get('pstate', '-')})",
+            "recommended_label": "Hạ xung nghỉ P8 (<400 MHz)",
+            "reason": "Card rời đang giữ xung cao dù tải dưới 10%. Hãy giữ chế độ nguồn NVIDIA Normal, tách trình duyệt sang iGPU hoặc đóng ứng dụng 3D chạy ngầm.",
+            "requires_admin": False,
+        })
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: sev_rank.get(f["severity"], 9))
 
@@ -3792,6 +4419,7 @@ def analyze_system_ai() -> dict:
         )
 
     return {
+        "ai_profile": resolved_profile,
         "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "is_admin": tuning["is_admin"],
         "hardware_profile": hw,
@@ -3809,10 +4437,22 @@ def analyze_system_ai() -> dict:
     }
 
 
-def apply_ai_recommendations(finding_ids: list = None) -> dict:
+def apply_ai_recommendations(finding_ids: list = None, ai_profile: str = None) -> dict:
     """Automatically apply selected (or all) AI-detected optimization findings."""
-    _ensure_tuning_backup()
-    analysis = analyze_system_ai()
+    try:
+        _ensure_tuning_backup()
+    except Exception as e:
+        return {
+            "success": False,
+            "partial": False,
+            "need_admin": not is_admin(),
+            "applied_count": 0,
+            "applied_titles": [],
+            "requires_reboot": False,
+            "errors": [str(e)],
+            "message": f"Không thể tạo bản sao lưu cấu hình: {e}",
+        }
+    analysis = analyze_system_ai(ai_profile=ai_profile)
     target_set = set(finding_ids) if finding_ids is not None else None
     to_apply = [
         f for f in analysis["findings"]
@@ -3825,6 +4465,8 @@ def apply_ai_recommendations(finding_ids: list = None) -> dict:
 
     for f in to_apply:
         fid = f["id"]
+        if fid.startswith("info:"):
+            continue
         try:
             if fid.startswith("setting:"):
                 meta = _apply_setting_action(f["setting_id"], f["target_value"])
@@ -3838,23 +4480,28 @@ def apply_ai_recommendations(finding_ids: list = None) -> dict:
                 clean_memory()
             elif fid == "action:clean_user_temp":
                 clean_junk_category("user_temp", use_recycle_bin=False)
+            elif fid == "action:enable_ram_daemon":
+                memory_daemon.update_config(enabled=True, threshold_pct=75.0)
             applied_titles.append(f["title"])
         except Exception as e:
             errors.append(f"{f['title']}: {e}")
 
-    fresh_analysis = analyze_system_ai()
+    fresh_analysis = analyze_system_ai(ai_profile=ai_profile)
     need_adm = bool(errors) and not is_admin()
     applied_count = len(applied_titles)
+    actionable = [f for f in to_apply if not f["id"].startswith("info:")]
 
     if applied_count == 0 and not errors:
         msg = "Hệ thống đã đạt trạng thái tối ưu hoàn hảo, không có mục nào cần sửa."
     elif not errors:
         msg = f"AI đã tự động tối ưu xong {applied_count} điểm tìm ra!"
-    else:
+    elif need_adm:
         msg = f"Đã tối ưu {applied_count} điểm. {len(errors)} mục hệ thống cần quyền Administrator."
+    else:
+        msg = f"Đã tối ưu {applied_count} điểm. {len(errors)} mục không khả dụng trên phần cứng hiện tại."
 
     return {
-        "success": (applied_count > 0 or not to_apply) and len(errors) == 0,
+        "success": (applied_count > 0 or not actionable) and len(errors) == 0,
         "partial": applied_count > 0 and len(errors) > 0,
         "need_admin": need_adm,
         "applied_count": applied_count,
@@ -3938,14 +4585,78 @@ def restore_tuning_defaults() -> dict:
             except Exception as e:
                 errors.append(f"{b_key}: {e}")
 
+        for b_key, pk, name in [
+            ("NetworkThrottlingIndex", "mmcss_sys", "NetworkThrottlingIndex"),
+            ("SystemResponsiveness", "mmcss_sys", "SystemResponsiveness"),
+            ("MmcssGpuPriority", "mmcss_games", "GPU Priority"),
+            ("MmcssPriority", "mmcss_games", "Priority"),
+            ("Win32PrioritySeparation", "prio_ctrl", "Win32PrioritySeparation"),
+            ("DODownloadMode", "delivery_opt", "DODownloadMode"),
+        ]:
+            if b_key not in reg:
+                continue
+            try:
+                val = reg.get(b_key)
+                if val is not None:
+                    _reg_write_dword(pk, name, int(val))
+                else:
+                    _reg_delete_value(pk, name)
+            except Exception as e:
+                errors.append(f"{b_key}: {e}")
+
+        for b_key, pk, name in [
+            ("MmcssSchedulingCategory", "mmcss_games", "Scheduling Category"),
+            ("MmcssSfioPriority", "mmcss_games", "SFIO Priority"),
+        ]:
+            if b_key not in reg:
+                continue
+            try:
+                val = reg.get(b_key)
+                if val is not None:
+                    _reg_write_str(pk, name, str(val))
+                else:
+                    _reg_delete_value(pk, name)
+            except Exception as e:
+                errors.append(f"{b_key}: {e}")
+
         if reg.get("DirectXUserGlobal") is not None:
-            _reg_write_str("gpu_pref", "DirectXUserGlobalSettings", reg["DirectXUserGlobal"])
+            try:
+                _reg_write_str("gpu_pref", "DirectXUserGlobalSettings", reg["DirectXUserGlobal"])
+            except Exception as e:
+                errors.append(f"DirectXUserGlobal: {e}")
 
         for exe, val in (reg.get("AppGpuPreferences") or {}).items():
-            if val:
-                _reg_write_str("gpu_pref", exe, val)
-            else:
-                _reg_delete_value("gpu_pref", exe)
+            try:
+                if val:
+                    _reg_write_str("gpu_pref", exe, val)
+                else:
+                    _reg_delete_value("gpu_pref", exe)
+            except Exception as e:
+                errors.append(f"AppGpuPref {exe}: {e}")
+
+        if "nagle" in b:
+            import winreg
+            for iface, vals in (b.get("nagle") or {}).items():
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{_TCPIP_IFACES_SUBKEY}\\{iface}", 0, winreg.KEY_SET_VALUE) as sk:
+                        for vn in ("TcpAckFrequency", "TCPNoDelay"):
+                            v = (vals or {}).get(vn)
+                            if v is not None:
+                                winreg.SetValueEx(sk, vn, 0, winreg.REG_DWORD, int(v))
+                            else:
+                                try:
+                                    winreg.DeleteValue(sk, vn)
+                                except OSError:
+                                    pass
+                except Exception as e:
+                    errors.append(f"Nagle {iface}: {e}")
+
+        netsh_b = b.get("netsh_tcp") or {}
+        if netsh_b.get("available"):
+            try:
+                _apply_netsh_tcp_optimal(False, overrides=netsh_b)
+            except Exception as e:
+                errors.append(f"TCP Stack: {e}")
 
         nv_backup = b.get("nvidia", {})
         if nv_backup:
@@ -3959,24 +4670,45 @@ def restore_tuning_defaults() -> dict:
                 errors.append(f"NVIDIA NVAPI: {e}")
     else:
         # True Windows & NVIDIA factory defaults
-        try:
-            _set_powercfg_pair("PROCTHROTTLEMIN", ac=5, dc=5)
-            _set_powercfg_pair("PROCTHROTTLEMAX", ac=100, dc=100)
-            _set_powercfg_pair("PERFBOOSTMODE", ac=2, dc=2)
-            _set_powercfg_pair("PROCFREQMAX", ac=0, dc=0)
-            _set_powercfg_pair("PROCFREQMAX1", ac=0, dc=0)
-            _set_powercfg_pair("ASPM", ac=1, dc=2)
-            _set_powercfg_pair("INTEL_GFX", ac=1, dc=1)
-        except Exception as e:
-            errors.append(f"Power Plan: {e}")
+        for key, ac_val, dc_val in [
+            ("PROCTHROTTLEMIN", 5, 5),
+            ("PROCTHROTTLEMAX", 100, 100),
+            ("PERFBOOSTMODE", 2, 2),
+            ("PROCFREQMAX", 0, 0),
+            ("PROCFREQMAX1", 0, 0),
+            ("CPMINCORES", 5, 5),
+            ("ASPM", 1, 2),
+            ("INTEL_GFX", 1, 1),
+            ("WIFI_POWER", 2, 3),
+        ]:
+            try:
+                _set_powercfg_pair(key, ac=ac_val, dc=dc_val)
+            except Exception as e:
+                low_e = str(e).lower()
+                if "access is denied" in low_e or "privilege" in low_e or "không thể" in low_e or not is_admin():
+                    errors.append(f"Power {key}: {e}")
 
         for pk, name, val in [
             ("game_cfg", "GameDVR_Enabled", 1),
             ("game_dvr", "AppCaptureEnabled", 1),
             ("personalize", "EnableTransparency", 1),
+            ("mmcss_sys", "NetworkThrottlingIndex", 10),
+            ("mmcss_sys", "SystemResponsiveness", 20),
+            ("mmcss_games", "GPU Priority", 8),
+            ("mmcss_games", "Priority", 2),
+            ("prio_ctrl", "Win32PrioritySeparation", 2),
         ]:
             try:
                 _reg_write_dword(pk, name, val)
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+
+        for pk, name, val in [
+            ("mmcss_games", "Scheduling Category", "Medium"),
+            ("mmcss_games", "SFIO Priority", "Normal"),
+        ]:
+            try:
+                _reg_write_str(pk, name, val)
             except Exception as e:
                 errors.append(f"{name}: {e}")
 
@@ -3985,11 +4717,22 @@ def restore_tuning_defaults() -> dict:
             ("edge_policy", "BackgroundModeEnabled"),
             ("edge_policy", "StartupBoostEnabled"),
             ("chrome_policy", "BackgroundModeEnabled"),
+            ("delivery_opt", "DODownloadMode"),
         ]:
             try:
                 _reg_delete_value(pk, name)
             except Exception as e:
                 errors.append(f"{name}: {e}")
+
+        try:
+            _set_nagle_disabled(_get_active_tcpip_interfaces(), False)
+        except Exception as e:
+            errors.append(f"Nagle: {e}")
+
+        try:
+            _apply_netsh_tcp_optimal(False)
+        except Exception as e:
+            errors.append(f"TCP Stack: {e}")
 
         for app in _discover_offload_apps():
             try:

@@ -754,7 +754,7 @@
         <div class="tuning-telemetry-grid">
           <div class="card tuning-telemetry-card">
             <div class="tuning-tele-top">
-              <span class="tuning-tele-kicker">NVIDIA GPU TRỰC TIẾP</span>
+              <span class="tuning-tele-kicker" id="tuning-gpu-kicker">NVIDIA GPU TRỰC TIẾP</span>
               <span class="badge" id="tuning-gpu-pstate"
                 style="background:rgba(16,185,129,0.15);color:var(--success);">P--</span>
             </div>
@@ -796,6 +796,14 @@
               <strong id="ai-diagnostic-score" class="ai-diag-score-val">--/100</strong>
             </div>
           </div>
+          <div class="ai-profile-bar" role="group" aria-label="Chế độ tối ưu AI">
+            <span class="ai-profile-label">Chế độ AI:</span>
+            <div class="ai-profile-pills">
+              <button type="button" class="ai-profile-btn active" data-profile="balanced">⚖️ Cân Bằng</button>
+              <button type="button" class="ai-profile-btn" data-profile="gaming">🎮 Max FPS &amp; Ping</button>
+              <button type="button" class="ai-profile-btn" data-profile="cool_low_spec">❄️ Siêu Mát / Máy Yếu</button>
+            </div>
+          </div>
           <div id="ai-diagnostic-summary" class="ai-diag-summary">
             Nhấn <strong>"AI Quét &amp; Phân Tích"</strong> để AI tự động kiểm tra CPU, GPU, phân luồng Game/iGPU, RAM
             và rác hệ thống.
@@ -814,6 +822,26 @@
               </svg>
               <span>⚡ Tối Ưu Ngay Các Điểm Tìm Ra</span>
             </button>
+          </div>
+        </div>
+
+        <!-- DNS Ping Benchmark & Quick Apply Card -->
+        <div id="dns-benchmark-card" class="card dns-benchmark-card" style="margin-bottom:14px;">
+          <div class="dns-head">
+            <div>
+              <h4>📡 Đo Ping DNS &amp; Tối Ưu Đường Truyền</h4>
+              <p>Kiểm tra độ trễ TCP/53 thực tế và chuyển nhanh DNS giảm ping, mở trang mượt hơn</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ping-dns">Đo Ping DNS</button>
+          </div>
+          <div id="dns-ping-results" class="dns-results-row">
+            <span class="dns-hint">Nhấn "Đo Ping DNS" để đo độ trễ tới Cloudflare, Google &amp; Quad9.</span>
+          </div>
+          <div class="dns-actions">
+            <button type="button" class="btn btn-secondary btn-sm dns-preset-btn" data-dns-preset="cloudflare">1.1.1.1 (Cloudflare)</button>
+            <button type="button" class="btn btn-secondary btn-sm dns-preset-btn" data-dns-preset="google">8.8.8.8 (Google)</button>
+            <button type="button" class="btn btn-secondary btn-sm dns-preset-btn" data-dns-preset="quad9">9.9.9.9 (Quad9)</button>
+            <button type="button" class="btn btn-secondary btn-sm dns-preset-btn" data-dns-preset="auto">Mặc định DHCP</button>
           </div>
         </div>
 

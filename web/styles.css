@@ -2238,5 +2238,180 @@ input:checked + .slider-toggle:before {
   color: var(--text-muted);
 }
 
+/* AI 3-Mode Profile Selector */
+.ai-profile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ai-profile-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ai-profile-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--card-border);
+}
+
+.ai-profile-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ai-profile-btn:hover {
+  color: var(--text-main);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ai-profile-btn.active {
+  background: rgba(0, 229, 255, 0.16);
+  border-color: rgba(0, 229, 255, 0.45);
+  color: var(--primary);
+}
+
+/* Advisory AI Finding */
+.tuning-pill.advisory {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.ai-finding-advisory {
+  cursor: default;
+  border-color: rgba(245, 158, 11, 0.25);
+}
+
+.ai-finding-advisory:hover {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.ai-advisory-icon {
+  flex-shrink: 0;
+  font-size: 0.95rem;
+  line-height: 1.3;
+  margin-top: 1px;
+}
+
+/* ==========================================================================
+   DNS Ping Benchmark & Quick Apply Card
+   ========================================================================== */
+#dns-benchmark-card,
+.dns-benchmark-card {
+  padding: 14px 16px;
+  contain: layout style paint;
+}
+
+.dns-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.dns-head h4 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.dns-head p {
+  margin: 2px 0 0 0;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.dns-results-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  min-height: 32px;
+  align-items: center;
+}
+
+.dns-hint {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.dns-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.26);
+  border: 1px solid var(--card-border);
+  font-size: 0.78rem;
+}
+
+.dns-pill-name {
+  color: var(--text-muted);
+}
+
+.dns-pill-ms {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+.dns-pill.best {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.dns-pill.best .dns-pill-name {
+  color: var(--text-main);
+}
+
+.dns-pill.best .dns-pill-ms {
+  color: #34d399;
+}
+
+.dns-pill.unreachable .dns-pill-ms {
+  color: #f87171;
+}
+
+.dns-best-tag {
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.dns-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dns-preset-btn.active {
+  border-color: rgba(0, 229, 255, 0.55);
+  color: var(--primary);
+  background: rgba(0, 229, 255, 0.12);
+}
+
+
 
 

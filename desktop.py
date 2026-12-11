@@ -7,6 +7,7 @@ Includes native Windows System Tray with real-time RAM usage percentage display 
 
 import os
 import sys
+import gc
 import time
 import ctypes
 from ctypes import wintypes
@@ -33,6 +34,10 @@ tray_icon = None
 force_quit_flag = [False]
 notified_hide_flag = [False]
 last_tray_pct = [-1]
+_window_hidden = [False]
+_TRAY_FONT = None
+_TRAY_ICON_CACHE = {}
+
 
 def make_dynamic_ram_icon(pct: int):
     """
@@ -40,9 +45,14 @@ def make_dynamic_ram_icon(pct: int):
     Color coded: Green (<60%), Amber (60-80%), Red (>=80%).
     Optimized for perfect centering and large, high-contrast visibility on Windows Taskbar.
     """
+    global _TRAY_FONT
+    pct = max(1, min(99, int(pct)))
+    cached = _TRAY_ICON_CACHE.get(pct)
+    if cached is not None:
+        return cached
+
     img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    pct = max(1, min(99, int(pct)))
 
     if pct < 60:
         bg_color = (16, 185, 129, 255)      # Cool Emerald Green
@@ -57,16 +67,17 @@ def make_dynamic_ram_icon(pct: int):
     # Draw rounded badge with crisp outline
     draw.rounded_rectangle([1, 1, 62, 62], radius=13, fill=bg_color, outline=border_color, width=2)
 
-    # Font selection: Size 44 bold font for high visibility in system tray
-    font = None
-    for name in ["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"]:
-        try:
-            font = ImageFont.truetype(name, 44)
-            break
-        except Exception:
-            pass
-    if not font:
-        font = ImageFont.load_default()
+    # Font selection: cache Size 44 bold font once for high visibility in system tray
+    if _TRAY_FONT is None:
+        for name in ["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"]:
+            try:
+                _TRAY_FONT = ImageFont.truetype(name, 44)
+                break
+            except Exception:
+                pass
+        if _TRAY_FONT is None:
+            _TRAY_FONT = ImageFont.load_default()
+    font = _TRAY_FONT
 
     text = str(pct)
     try:
@@ -83,6 +94,7 @@ def make_dynamic_ram_icon(pct: int):
     draw.text((x + 1, y + 1), text, font=font, fill=(0, 0, 0, 180))
     # Crisp white text
     draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+    _TRAY_ICON_CACHE[pct] = img
     return img
 
 def get_window_hwnd():
@@ -233,6 +245,7 @@ def _set_webview_suspended(suspended: bool):
 def show_main_window(icon=None, item=None):
     """Restore and bring main window to the foreground, perfectly centered."""
     global main_window
+    _window_hidden[0] = False
     try:
         if main_window:
             _set_webview_suspended(False)
@@ -242,6 +255,7 @@ def show_main_window(icon=None, item=None):
 def hide_main_window(icon=None, item=None):
     """Minimize main window to tray and suspend WebView2 processes."""
     global main_window
+    _window_hidden[0] = True
     try:
         if main_window:
             _set_webview_suspended(True)
@@ -249,6 +263,7 @@ def hide_main_window(icon=None, item=None):
             hwnd = get_window_hwnd()
             if hwnd:
                 ctypes.windll.user32.ShowWindow(hwnd, 0)
+        gc.collect()
     except Exception as e:
         print(f"[hide_main_window error]: {e}")
 
@@ -290,8 +305,12 @@ def force_quit_application(icon=None, item=None):
     threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
 
 def tray_monitor_loop():
-    """Background daemon thread updating RAM percentage on the Tray icon every 2.5s."""
+    """Background daemon thread updating RAM percentage on the Tray icon."""
     global tray_icon
+    try:
+        cleaner_core._kernel32.SetThreadPriority(cleaner_core._kernel32.GetCurrentThread(), -15)
+    except Exception:
+        pass
     while not force_quit_flag[0]:
         try:
             if tray_icon:
@@ -310,7 +329,7 @@ def tray_monitor_loop():
                     last_tray_pct[0] = pct
         except Exception:
             pass
-        time.sleep(2.5)
+        time.sleep(4.0 if _window_hidden[0] else 2.5)
 
 def toggle_tray_autostart(icon=None, item=None):
     """Toggle autostart with Windows from the System Tray menu."""
@@ -547,9 +566,9 @@ class CleanPCApi:
         except Exception as e:
             return {"success": False, "message": str(e)}
 
-    def get_tuning_status(self):
+    def get_tuning_status(self, ai_profile=None):
         try:
-            return cleaner_core.get_system_tuning_status()
+            return cleaner_core.get_system_tuning_status(ai_profile=ai_profile)
         except Exception as e:
             return {"error": str(e)}
 
@@ -571,23 +590,35 @@ class CleanPCApi:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    def optimize_all_tuning(self):
+    def optimize_all_tuning(self, ai_profile=None):
         try:
-            return cleaner_core.apply_optimal_tuning_profile()
+            return cleaner_core.apply_optimal_tuning_profile(ai_profile=ai_profile)
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    def ai_analyze_tuning(self):
+    def ai_analyze_tuning(self, ai_profile=None):
         try:
-            return cleaner_core.analyze_system_ai()
+            return cleaner_core.analyze_system_ai(ai_profile=ai_profile)
         except Exception as e:
             return {"error": str(e)}
 
-    def ai_apply_tuning(self, finding_ids=None):
+    def ai_apply_tuning(self, finding_ids=None, ai_profile=None):
         try:
-            return cleaner_core.apply_ai_recommendations(finding_ids)
+            return cleaner_core.apply_ai_recommendations(finding_ids, ai_profile=ai_profile)
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    def ping_dns(self):
+        try:
+            return cleaner_core.ping_dns_servers()
+        except Exception as e:
+            return {"servers": [], "error": str(e)}
+
+    def apply_dns(self, preset="cloudflare"):
+        try:
+            return cleaner_core.apply_dns_preset(preset)
+        except Exception as e:
+            return {"success": False, "need_admin": False, "message": str(e)}
 
     def restore_tuning_defaults(self):
         try:
