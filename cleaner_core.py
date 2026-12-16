@@ -2913,6 +2913,40 @@ def _discover_offload_apps() -> list:
     return apps
 
 
+def _find_conflicting_igpu_prefs() -> list:
+    """List UserGpuPreferences EXE entries forced to iGPU (GpuPreference=1) that conflict with dGPU-only MUX."""
+    import winreg
+    conflicts = []
+    try:
+        _, subkey = _REG_PATHS["gpu_pref"]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+            idx = 0
+            while True:
+                try:
+                    name, val, _ = winreg.EnumValue(key, idx)
+                    idx += 1
+                    if name.lower().endswith(".exe") and "gpupreference=1" in str(val).lower():
+                        conflicts.append(name)
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return conflicts
+
+
+def _clear_conflicting_igpu_prefs() -> int:
+    """Remove GpuPreference=1 entries so apps render directly on dGPU without DWM/PCIe copyback."""
+    conflicts = _find_conflicting_igpu_prefs()
+    removed = 0
+    for name in conflicts:
+        try:
+            _reg_delete_value("gpu_pref", name)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
 def _ensure_games_high_perf_gpu() -> int:
     """Route detected games to High-Performance dGPU (GpuPreference=2) and fix misrouted game EXEs."""
     import winreg
@@ -4283,7 +4317,7 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
     # 2. Scan Game GPU routing
     findings.extend(_scan_game_gpu_findings(dgpu_label, display_mux))
 
-    # 3. Scan Background iGPU offload (only when Hybrid Optimus is active)
+    # 3. Scan Background iGPU offload (Hybrid Optimus) or detect iGPU conflict (dGPU-only MUX)
     if hw.get("can_offload_igpu"):
         for app in tuning.get("offload_apps", []):
             if not app.get("is_igpu"):
@@ -4299,6 +4333,22 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
                     "reason": f"Tách trình duyệt/app nền sang {igpu_short} giúp card rời hạ xung ngủ mát khi không chơi game.",
                     "requires_admin": False,
                 })
+    elif hw.get("dgpu_only"):
+        conflicts = _find_conflicting_igpu_prefs()
+        if conflicts:
+            unique_names = list(dict.fromkeys(os.path.basename(p) for p in conflicts))
+            sample = ", ".join(unique_names[:4]) + ("..." if len(unique_names) > 4 else "")
+            findings.append({
+                "id": "action:clear_dgpu_only_igpu_conflicts",
+                "action_type": "clear_igpu_conflicts",
+                "severity": "high",
+                "category": "Xung đột MUX GPU-Only",
+                "title": f"Phát hiện {len(conflicts)} mục ứng dụng bị ép {igpu_short} gây xung đột ở chế độ NVIDIA GPU only",
+                "current_label": f"{len(conflicts)} mục gắn GpuPreference=1 ({sample})",
+                "recommended_label": "Gỡ GpuPreference=1 để chạy thẳng trên card rời (Hết giật lag DWM)",
+                "reason": f"Màn hình đang khóa trực tiếp qua {dgpu_label} nhưng các app nền lại bị ép render trên {igpu_short}, buộc Windows copy ngược khung hình qua PCIe gây drop FPS và micro-stutter.",
+                "requires_admin": False,
+            })
 
     # 4. Scan RAM & Standby Cache pressure
     if mem["used_percent"] >= 75 or (
@@ -4482,6 +4532,8 @@ def apply_ai_recommendations(finding_ids: list = None, ai_profile: str = None) -
                 clean_junk_category("user_temp", use_recycle_bin=False)
             elif fid == "action:enable_ram_daemon":
                 memory_daemon.update_config(enabled=True, threshold_pct=75.0)
+            elif fid == "action:clear_dgpu_only_igpu_conflicts":
+                _clear_conflicting_igpu_prefs()
             applied_titles.append(f["title"])
         except Exception as e:
             errors.append(f"{f['title']}: {e}")
