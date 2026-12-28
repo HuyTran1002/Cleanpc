@@ -614,6 +614,12 @@ class CleanPCApi:
         except Exception as e:
             return {"servers": [], "error": str(e)}
 
+    def scan_security_threats(self):
+        try:
+            return cleaner_core.scan_security_threats()
+        except Exception as e:
+            return {"status": "error", "threats_count": 0, "findings": [], "error": str(e)}
+
     def apply_dns(self, preset="cloudflare"):
         try:
             return cleaner_core.apply_dns_preset(preset)

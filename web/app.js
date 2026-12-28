@@ -1853,7 +1853,8 @@ function renderTuningView(data) {
     const settings = data.settings || [];
 
     groupsContainer.innerHTML = groups.map(group => {
-      const items = settings.filter(s => s.group === group.id);
+      const items = settings.filter(s => s.group === group.id && s.available);
+      if (!items.length) return '';
       const optCount = items.filter(i => i.is_optimal).length;
 
       const itemsHtml = items.map(item => {
@@ -1917,7 +1918,7 @@ function renderTuningView(data) {
           <div class="tuning-items-list">${itemsHtml}</div>
         </div>
       `;
-    }).join('');
+    }).filter(Boolean).join('');
 
     groupsContainer.querySelectorAll('.tuning-toggle-input').forEach(el => {
       el.addEventListener('change', () => {
@@ -2191,7 +2192,7 @@ async function runAiSmartScan(autoSilent = false, profile = null) {
     btn.innerHTML = `<span class="pulse-dot"></span> AI đang quét PC...`;
   }
   if (summaryEl && (!state.aiAnalysis || !autoSilent)) {
-    summaryEl.innerHTML = `<span class="pulse-dot" style="display:inline-block;margin-right:8px;"></span> AI đang quét cấu hình CPU, GPU, phân luồng Game, RAM và tệp tạm...`;
+    summaryEl.innerHTML = `<span class="pulse-dot" style="display:inline-block;margin-right:8px;"></span> AI đang quét CPU, GPU, Mạng, mã độc, đánh cắp token &amp; đào coin ẩn...`;
   }
 
   try {
@@ -2287,6 +2288,23 @@ function renderAiDiagnostic(data) {
     summaryEl.textContent = data.ai_summary || '';
   }
 
+  const secStrip = document.getElementById('ai-security-strip');
+  const secStatusEl = document.getElementById('ai-security-status');
+  const secMetaEl = document.getElementById('ai-security-meta');
+  const sec = data.security;
+  if (secStrip && secStatusEl && sec) {
+    const cnt = Number(sec.threats_count || 0);
+    secStrip.classList.remove('clean', 'danger');
+    secStrip.classList.add(cnt > 0 ? 'danger' : 'clean');
+    secStatusEl.textContent = cnt > 0
+      ? `🚨 CẢNH BÁO BẢO MẬT: Phát hiện ${cnt} mối đe dọa (mã độc / đánh cắp token / đào coin ẩn)!`
+      : '🛡️ Bảo mật AI: Hệ thống sạch — 0 mã độc, 0 đánh cắp token, 0 đào coin GPU ẩn';
+    if (secMetaEl) {
+      const sc = sec.scanned || {};
+      secMetaEl.textContent = `Đã quét ${sc.processes ?? 0} tiến trình • ${sc.gpu_processes ?? 0} GPU • ${sc.discord_modules ?? 0} Discord • ${sc.startup_entries ?? 0} Startup (${sec.scan_ms ?? 0} ms)`;
+    }
+  }
+
   const listEl = document.getElementById('ai-findings-list');
   const footerEl = document.getElementById('ai-diagnostic-footer');
   const findings = data.findings || [];
@@ -2316,8 +2334,10 @@ function renderAiDiagnostic(data) {
     if (!advisory) actionableCount += 1;
 
     const checked = !advisory && state.selectedAiFindingIds.has(f.id) ? 'checked' : '';
+    const isThreat = String(f.action_type || '').startsWith('threat_') || String(f.id || '').includes('threat');
     const sevClass = f.severity === 'high' ? 'high' : (f.severity === 'low' ? 'low' : 'medium');
-    const sevText = sevLabels[f.severity] || 'Khuyên tối ưu';
+    const sevText = isThreat ? 'Nguy hiểm' : (sevLabels[f.severity] || 'Khuyên tối ưu');
+    const rowThreatClass = isThreat ? ' ai-finding-threat' : '';
     const adminPill = (f.requires_admin && !data.is_admin)
       ? `<span class="tuning-pill admin">Cần Admin</span>`
       : '';
@@ -2345,15 +2365,15 @@ function renderAiDiagnostic(data) {
 
     if (advisory) {
       return `
-        <div class="ai-finding-row ai-finding-advisory">
-          <span class="ai-advisory-icon" aria-hidden="true">⚠️</span>
+        <div class="ai-finding-row ai-finding-advisory${rowThreatClass}">
+          <span class="ai-advisory-icon" aria-hidden="true">${isThreat ? '🚨' : '⚠️'}</span>
           ${bodyHtml}
         </div>
       `;
     }
 
     return `
-      <label class="ai-finding-row">
+      <label class="ai-finding-row${rowThreatClass}">
         <input type="checkbox" class="custom-checkbox ai-finding-chk" data-finding-id="${escapeHtml(f.id)}" ${checked}>
         ${bodyHtml}
       </label>

@@ -123,6 +123,8 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
             self._send_json(cleaner_core.analyze_system_ai(ai_profile=profile))
         elif path == "/api/tuning/ping_dns":
             self._send_json(cleaner_core.ping_dns_servers())
+        elif path == "/api/security/scan":
+            self._send_json(cleaner_core.scan_security_threats())
         elif path.startswith("/api/"):
             self._send_json({"error": "Endpoint not found"}, 404)
         else:
@@ -326,6 +328,8 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
         elif path == "/api/tuning/apply_dns":
             res = cleaner_core.apply_dns_preset(body.get("preset", "cloudflare"))
             self._send_json(res)
+        elif path == "/api/security/scan":
+            self._send_json(cleaner_core.scan_security_threats())
         elif path == "/api/tuning/restore":
             res = cleaner_core.restore_tuning_defaults()
             self._send_json(res)

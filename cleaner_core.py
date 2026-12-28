@@ -1593,14 +1593,144 @@ def get_foreground_process_id() -> int:
         pass
     return 0
 
+_MEM_PROTECTED_EXES = {
+    "dwm.exe", "csrss.exe", "audiodg.exe",
+    "nvcontainer.exe", "nvdisplay.container.exe", "nvoawrappercache.exe", "nvtelemetrycontainer.exe",
+    "amdrsserv.exe", "radeonsoftware.exe", "igfxem.exe",
+    "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "cleanpc_master.exe",
+}
+_known_game_exes_cache = None
+_known_game_exes_time = 0.0
+_known_game_exes_lock = threading.Lock()
+
+def _get_known_game_exes() -> set:
+    """Return cached set of lowercase game EXE basenames from GameConfigStore & GpuPreference=2."""
+    global _known_game_exes_cache, _known_game_exes_time
+    now = time.monotonic()
+    with _known_game_exes_lock:
+        if _known_game_exes_cache is not None and (now - _known_game_exes_time < 60.0):
+            return _known_game_exes_cache
+
+    safe_2d = globals().get("_SAFE_IGPU_OFFLOAD_EXES", set())
+    games = set()
+    try:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"System\GameConfigStore\Children", 0, winreg.KEY_READ) as root:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, idx)
+                        idx += 1
+                        with winreg.OpenKey(root, sub, 0, winreg.KEY_READ) as sk:
+                            try:
+                                exe_p, _ = winreg.QueryValueEx(sk, "MatchedExeFullPath")
+                                base = os.path.basename(str(exe_p)).lower()
+                                if base.endswith(".exe") and base not in safe_2d and base not in _MEM_PROTECTED_EXES:
+                                    games.add(base)
+                            except OSError:
+                                pass
+                    except OSError:
+                        break
+        except OSError:
+            pass
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\DirectX\UserGpuPreferences", 0, winreg.KEY_READ) as gk:
+                idx = 0
+                while True:
+                    try:
+                        name, val, _ = winreg.EnumValue(gk, idx)
+                        idx += 1
+                        if name.lower().endswith(".exe") and "gpupreference=2" in str(val).lower():
+                            base = os.path.basename(name).lower()
+                            if base not in safe_2d and base not in _MEM_PROTECTED_EXES:
+                                games.add(base)
+                    except OSError:
+                        break
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+    with _known_game_exes_lock:
+        _known_game_exes_cache = games
+        _known_game_exes_time = now
+    return games
+
+def _get_handle_exe_basename(h_proc) -> str:
+    """Query lowercase executable basename from an open process handle."""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        sz = wintypes.DWORD(1024)
+        if _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(sz)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        pass
+    return ""
+
+def _get_pid_exe_basename(pid: int) -> str:
+    """Query lowercase executable basename for a given PID."""
+    if not pid or pid <= 4:
+        return ""
+    h_proc = None
+    try:
+        h_proc = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h_proc:
+            return _get_handle_exe_basename(h_proc)
+    except Exception:
+        pass
+    finally:
+        if h_proc:
+            try:
+                _kernel32.CloseHandle(h_proc)
+            except Exception:
+                pass
+    return ""
+
 def is_gaming_or_fullscreen() -> bool:
-    """Check if a DirectX/Vulkan game is running in fullscreen or user is in presentation mode."""
+    """Detect fullscreen, borderless-fullscreen, or windowed known games to prevent DXGI/DWM conflicts."""
     try:
         state = wintypes.DWORD()
         res = _shell32.SHQueryUserNotificationState(ctypes.byref(state))
-        if res == 0:
+        if res == 0 and state.value in (2, 3, 4):
             # 2 = QUNS_BUSY, 3 = QUNS_RUNNING_D3D_FULL_SCREEN, 4 = QUNS_PRESENTATION_MODE
-            return state.value in (2, 3, 4)
+            return True
+    except Exception:
+        pass
+
+    # Check if foreground process is a known game (covers Windowed, Borderless, & Fullscreen transitions)
+    try:
+        fg_pid = get_foreground_process_id()
+        if fg_pid > 4:
+            fg_name = _get_pid_exe_basename(fg_pid)
+            if fg_name and fg_name in _get_known_game_exes():
+                return True
+
+            # Borderless fullscreen heuristic (exclude Windows shell desktop)
+            if fg_name not in ("explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe"):
+                hwnd = _user32.GetForegroundWindow()
+                if hwnd:
+                    class _FG_RECT(ctypes.Structure):
+                        _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+                    class _FG_MINFO(ctypes.Structure):
+                        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _FG_RECT), ("rcWork", _FG_RECT), ("dwFlags", wintypes.DWORD)]
+
+                    wrect = _FG_RECT()
+                    if _user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+                        hmon = _user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+                        if hmon:
+                            mi = _FG_MINFO()
+                            mi.cbSize = ctypes.sizeof(_FG_MINFO)
+                            if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                                mw = max(1, mi.rcMonitor.right - mi.rcMonitor.left)
+                                mh = max(1, mi.rcMonitor.bottom - mi.rcMonitor.top)
+                                ww = max(0, wrect.right - wrect.left)
+                                wh = max(0, wrect.bottom - wrect.top)
+                                if (ww * wh) >= (mw * mh * 0.98):
+                                    return True
     except Exception:
         pass
     return False
@@ -1695,7 +1825,9 @@ def clean_memory(
     # 3 = MemoryPurgeLowPriorityStandbyList
     if _NtSetSystemInformation:
         try:
-            if empty_working_sets:
+            # CRITICAL: Never run global MemoryEmptyWorkingSets (0) when skip_foreground=True,
+            # because it flushes dwm.exe, GPU drivers, and active fullscreen games -> AppHangB1!
+            if empty_working_sets and not skip_foreground:
                 cmd_ws = ctypes.c_int(0)
                 res = _NtSetSystemInformation(80, ctypes.byref(cmd_ws), ctypes.sizeof(cmd_ws))
                 if res == 0:
@@ -1715,25 +1847,28 @@ def clean_memory(
         except Exception as e:
             print(f"[Warning] NtSetSystemInformation call: {e}")
 
-    # 2. Targeted Working Set Trimming for running processes (with foreground protection)
+    # 2. Targeted Working Set Trimming for background processes only (protects foreground, DWM, GPU drivers, games)
     if empty_working_sets and _K32EmptyWorkingSet:
         try:
-            # Query all process IDs
+            known_games = _get_known_game_exes()
             pids = (wintypes.DWORD * 2048)()
             cb_needed = wintypes.DWORD()
             if _psapi.EnumProcesses(ctypes.byref(pids), ctypes.sizeof(pids), ctypes.byref(cb_needed)):
                 count = cb_needed.value // ctypes.sizeof(wintypes.DWORD)
-                PROCESS_QUERY_INFORMATION = 0x0400
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
                 PROCESS_SET_QUOTA = 0x0100
 
                 for i in range(count):
                     pid = pids[i]
                     if pid == 0 or pid == 4 or pid == current_pid or pid == foreground_pid:
-                        # Skip system idle, system, self, and foreground app
                         continue
-                    h_proc = _kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, False, pid)
+                    h_proc = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, False, pid)
                     if h_proc:
                         try:
+                            if skip_foreground:
+                                exe_name = _get_handle_exe_basename(h_proc)
+                                if exe_name and (exe_name in _MEM_PROTECTED_EXES or exe_name in known_games):
+                                    continue
                             if _K32EmptyWorkingSet(h_proc):
                                 working_sets_cleaned += 1
                         finally:
@@ -2444,6 +2579,7 @@ _POWER_SETTING_GUIDS = {
 
 _REG_PATHS = {
     "gfx_drivers": (True, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"),
+    "dwm": (True, r"SOFTWARE\Microsoft\Windows\Dwm"),
     "game_bar": (False, r"Software\Microsoft\GameBar"),
     "game_cfg": (False, r"System\GameConfigStore"),
     "game_dvr": (False, r"Software\Microsoft\Windows\CurrentVersion\GameDVR"),
@@ -2459,10 +2595,10 @@ _REG_PATHS = {
 }
 
 _TUNING_GROUPS = [
-    {"id": "nvidia", "title": "Card Đồ Họa NVIDIA (Global Profile)", "subtitle": "Kiểm soát nguồn điện, FPS, Optimus và độ trễ ngay ở tầng driver NVAPI"},
-    {"id": "power", "title": "CPU, PCIe & Intel iGPU Power Plan", "subtitle": "Tối ưu riêng cho lúc cắm sạc (mượt) và dùng pin (mát, bền pin)"},
-    {"id": "windows", "title": "Windows Gaming & Tiết Kiệm Tài Nguyên Nền", "subtitle": "HAGS, Game Mode, VRR và tắt các tiến trình/hiệu ứng chạy ngầm"},
-    {"id": "network", "title": "Mạng Mạnh & Giảm Ping Game (Low Latency)", "subtitle": "Tối ưu TCP Stack, tắt Nagle/Network Throttling, chống nhảy ping Wi-Fi và đo DNS nhanh nhất"},
+    {"id": "nvidia", "title": "Card Đồ Họa NVIDIA (Global Profile)", "subtitle": "Kiểm soát nguồn điện, Optimus MUX, Hz màn hình và độ trễ ngay ở tầng driver NVAPI"},
+    {"id": "power", "title": "CPU, Core Parking & PCIe Power Plan", "subtitle": "Tối ưu CPU Turbo, Core Parking & PCIe cho lúc cắm sạc (mượt) và dùng pin (mát, bền pin)"},
+    {"id": "windows", "title": "Windows Gaming & Tiết Kiệm Tài Nguyên Nền", "subtitle": "HAGS, Windows Game Mode, tắt Xbox DVR & tiến trình nền gây ngốn RAM/CPU"},
+    {"id": "network", "title": "Mạng Mạnh & Giảm Ping Game (Low Latency)", "subtitle": "Tối ưu TCP Stack (RSS), gỡ bóp băng thông Windows, chống nhảy ping Wi-Fi & tắt P2P Update"},
 ]
 
 
@@ -2517,7 +2653,7 @@ def _merge_dx_global_settings(existing: str, enable_vrr: bool) -> str:
                 if k:
                     pairs[k] = v.strip()
     target = "1" if enable_vrr else "0"
-    pairs["SwapEffectUpgradeEnable"] = "1" if enable_vrr else pairs.get("SwapEffectUpgradeEnable", "1")
+    pairs["SwapEffectUpgradeEnable"] = target
     pairs["VRROptimizeEnable"] = target
     return ";".join(f"{k}={v}" for k, v in pairs.items()) + ";"
 
@@ -3238,12 +3374,19 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
     else:
         form_factor_label = "Laptop Văn phòng / Mỏng nhẹ"
 
-    if is_high_perf_laptop and cpu_base_mhz >= 2000:
-        recommended_freq_cap = max(3600, min(4000, int(round((cpu_base_mhz + 900) / 100.0) * 100)))
+    if is_high_perf_laptop and cpu_base_mhz >= 1800:
+        raw_bal = int(round((cpu_base_mhz + 900) / 100.0) * 100)
+        recommended_freq_cap = max(cpu_base_mhz + 300, max(3600, min(4200, raw_bal)))
+        recommended_freq_cap_gaming = max(4000, min(4600, recommended_freq_cap + 400))
+        recommended_freq_cap_cool = max(cpu_base_mhz, recommended_freq_cap - 300)
     elif is_high_perf_laptop:
         recommended_freq_cap = 3800
+        recommended_freq_cap_gaming = 4200
+        recommended_freq_cap_cool = 3500
     else:
         recommended_freq_cap = 0
+        recommended_freq_cap_gaming = 0
+        recommended_freq_cap_cool = 0
 
     recommended_hags = bool(is_rtx_40_plus)
     recommended_boost_dc = bool(is_laptop and not has_nvidia)
@@ -3269,6 +3412,8 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
         "dgpu_only": dgpu_only,
         "form_factor_label": form_factor_label,
         "recommended_freq_cap": recommended_freq_cap,
+        "recommended_freq_cap_gaming": recommended_freq_cap_gaming,
+        "recommended_freq_cap_cool": recommended_freq_cap_cool,
         "recommended_hags": recommended_hags,
         "recommended_boost_dc": recommended_boost_dc,
         "recommended_max_dc": recommended_max_dc,
@@ -3317,6 +3462,7 @@ def get_tuning_telemetry() -> dict:
 
 _nvidia_smi_checked = False
 _nvidia_smi_path = None
+_nvidia_smi_lock = threading.Lock()
 
 def _get_nvidia_telemetry() -> dict:
     global _nvidia_smi_checked, _nvidia_smi_path
@@ -3338,42 +3484,43 @@ def _get_nvidia_telemetry() -> dict:
     }
     if not _nvidia_smi_path:
         return info
-    try:
-        res = subprocess.run(
-            [
-                _nvidia_smi_path,
-                "--query-gpu=name,pstate,temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu,memory.used",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            creationflags=flags,
-            timeout=3,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
-            if len(parts) >= 6:
-                def _num(s):
-                    try:
-                        return float(s) if "N/A" not in s else None
-                    except ValueError:
-                        return None
+    with _nvidia_smi_lock:
+        try:
+            res = subprocess.run(
+                [
+                    _nvidia_smi_path,
+                    "--query-gpu=name,pstate,temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu,memory.used",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=flags,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 6:
+                    def _num(s):
+                        try:
+                            return float(s) if "N/A" not in s else None
+                        except ValueError:
+                            return None
 
-                info.update({
-                    "available": True,
-                    "name": parts[0],
-                    "pstate": parts[1],
-                    "temp_c": _num(parts[2]),
-                    "power_w": _num(parts[3]),
-                    "clock_mhz": _num(parts[4]),
-                    "mem_clock_mhz": _num(parts[5]),
-                    "util_pct": _num(parts[6]) if len(parts) >= 7 else None,
-                    "mem_used_mb": _num(parts[7]) if len(parts) >= 8 else None,
-                })
-    except Exception:
-        pass
+                    info.update({
+                        "available": True,
+                        "name": parts[0],
+                        "pstate": parts[1],
+                        "temp_c": _num(parts[2]),
+                        "power_w": _num(parts[3]),
+                        "clock_mhz": _num(parts[4]),
+                        "mem_clock_mhz": _num(parts[5]),
+                        "util_pct": _num(parts[6]) if len(parts) >= 7 else None,
+                        "mem_used_mb": _num(parts[7]) if len(parts) >= 8 else None,
+                    })
+        except Exception:
+            pass
     return info
 
 
@@ -3441,6 +3588,7 @@ def _ensure_tuning_backup():
                         "MmcssSfioPriority": _reg_read("mmcss_games", "SFIO Priority", None),
                         "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
                         "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
+                        "OverlayTestMode": _reg_read("dwm", "OverlayTestMode", None),
                     }
                     changed = False
                     for rk, rv in v2_reg_defaults.items():
@@ -3500,6 +3648,7 @@ def _ensure_tuning_backup():
                 "MmcssSfioPriority": _reg_read("mmcss_games", "SFIO Priority", None),
                 "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
                 "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
+                "OverlayTestMode": _reg_read("dwm", "OverlayTestMode", None),
                 "AppGpuPreferences": app_backup,
             },
         }
@@ -3518,8 +3667,11 @@ def _apply_setting_action(setting_id: str, value) -> dict:
     elif setting_id in ("nv_power_mode", "nv_tex_quality", "nv_vsync"):
         _write_nvdrs_updates({_NVIDIA_PROFILE_KEYS[setting_id]: int(value)})
     elif setting_id == "nv_optimus":
-        val = 1 if bool(value) else 16
-        _write_nvdrs_updates({0x10F9DC80: val, 0x10F9DC81: val})
+        if bool(value):
+            _write_nvdrs_updates({0x10F9DC80: 1, 0x10F9DC81: 1})
+        else:
+            # Remove global dGPU override so NVIDIA reverts to Auto-select (allows Advanced Optimus MUX switchback)
+            _write_nvdrs_updates({0x10F9DC80: None, 0x10F9DC81: None})
     elif setting_id == "nv_low_latency":
         _write_nvdrs_updates({0x007BA09E: 1 if bool(value) else None})
     elif setting_id == "nv_tex_opt":
@@ -3555,6 +3707,12 @@ def _apply_setting_action(setting_id: str, value) -> dict:
     # Windows Gaming & Background Efficiency
     elif setting_id == "win_hags":
         _reg_write_dword("gfx_drivers", "HwSchMode", 2 if bool(value) else 1)
+        requires_reboot = True
+    elif setting_id == "win_mpo_off":
+        if bool(value):
+            _reg_write_dword("dwm", "OverlayTestMode", 5)
+        else:
+            _reg_delete_value("dwm", "OverlayTestMode")
         requires_reboot = True
     elif setting_id == "win_gamemode":
         on = 1 if bool(value) else 0
@@ -3626,19 +3784,17 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
     refresh_hz = _get_display_refresh_hz()
     rec_fps = _recommended_max_fps(refresh_hz)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         f_tele = pool.submit(_get_nvidia_telemetry)
         f_pwr = pool.submit(_query_powercfg_all)
         f_nv = pool.submit(_read_nvdrs_raw, list(_NVIDIA_PROFILE_KEYS.values()))
         f_apps = pool.submit(_discover_offload_apps)
         f_tcp = pool.submit(_query_netsh_tcp)
-        f_ifaces = pool.submit(_get_active_tcpip_interfaces)
         telemetry = f_tele.result()
         pwr = f_pwr.result()
         nv_ok, nv_raw = f_nv.result()
         discovered_apps = f_apps.result()
         netsh_tcp = f_tcp.result()
-        active_ifaces = f_ifaces.result()
 
     hw = _get_hardware_profile(telemetry, display_mux)
     pvals = pwr["values"]
@@ -3647,28 +3803,31 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         entry = nv_raw.get(sid)
         return int(entry["value"]) if entry is not None else default
 
-    cur_max_fps = _nv_val(0x10835002, 0)
     hz_label = f"{refresh_hz}Hz" if refresh_hz else "tối đa"
     dgpu_label = telemetry["name"] if telemetry.get("available") else "card đồ họa rời"
-    igpu_label = display_mux["igpu_name"] or display_mux["igpu_short"] or "iGPU"
 
-    rec_freq_cap = hw["recommended_freq_cap"]
     if resolved_profile == "gaming":
-        rec_freq_cap = 0
-    elif resolved_profile == "cool_low_spec" and hw["is_high_perf_laptop"]:
-        rec_freq_cap = min(rec_freq_cap or 3500, 3500)
+        rec_freq_cap = hw.get("recommended_freq_cap_gaming", 0)
+    elif resolved_profile == "cool_low_spec":
+        rec_freq_cap = hw.get("recommended_freq_cap_cool", 0)
+    else:
+        rec_freq_cap = hw.get("recommended_freq_cap", 0)
 
     rec_low_latency = (resolved_profile == "gaming") and bool(hw["has_nvidia"])
-    rec_hags = hw["recommended_hags"]
-    rec_boost_dc = hw["recommended_boost_dc"]
-    rec_max_dc = hw["recommended_max_dc"]
+    rec_hags = bool(hw["recommended_hags"]) and (resolved_profile != "cool_low_spec")
+    rec_core_parking = (resolved_profile != "cool_low_spec")
+    rec_boost_dc = (
+        True if resolved_profile == "cool_low_spec"
+        else (False if resolved_profile == "gaming" else hw["recommended_boost_dc"])
+    )
 
     dx_global = str(_reg_read("gpu_pref", "DirectXUserGlobalSettings", "") or "")
+    vrr_is_on = ("VRROptimizeEnable=1" in dx_global or "SwapEffectUpgradeEnable=1" in dx_global)
     hags_val = _reg_read("gfx_drivers", "HwSchMode", 1)
+    mpo_val = _reg_read("dwm", "OverlayTestMode", None)
     game_mode_val = _reg_read("game_bar", "AutoGameModeEnabled", 0)
     dvr_cfg = _reg_read("game_cfg", "GameDVR_Enabled", 1)
     dvr_cap = _reg_read("game_dvr", "AppCaptureEnabled", 1)
-    transparency_val = _reg_read("personalize", "EnableTransparency", 1)
     uwp_bg_val = _reg_read("uwp_bg", "GlobalUserDisabled", 0)
     edge_bg = _reg_read("edge_policy", "BackgroundModeEnabled", 1)
     edge_boost = _reg_read("edge_policy", "StartupBoostEnabled", 1)
@@ -3684,12 +3843,10 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         and mmcss_sched.lower() == "high"
         and mmcss_sfio.lower() == "high"
     )
-    prio_sep_val = _reg_read("prio_ctrl", "Win32PrioritySeparation", 2)
 
     net_throt_val = _reg_read("mmcss_sys", "NetworkThrottlingIndex", 10)
     sys_resp_val = _reg_read("mmcss_sys", "SystemResponsiveness", 20)
     net_throt_optimal = (net_throt_val == 0xFFFFFFFF and sys_resp_val == 10)
-    nagle_off = _read_nagle_disabled(active_ifaces)
     tcp_stack_optimal = (
         netsh_tcp.get("autotuninglevel") == "normal"
         and netsh_tcp.get("rss") == "enabled"
@@ -3700,13 +3857,17 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
     p_boost_ac = pvals["PERFBOOSTMODE"]["ac"]
     p_boost_dc = pvals["PERFBOOSTMODE"]["dc"]
     p_freq_cap = pvals["PROCFREQMAX1"]["ac"] if pvals["PROCFREQMAX1"]["ac"] is not None else pvals["PROCFREQMAX"]["ac"]
-    p_max_dc = pvals["PROCTHROTTLEMAX"]["dc"]
     p_core_parking_ac = pvals["CPMINCORES"]["ac"]
     p_aspm = pvals["ASPM"]
-    p_igpu = pvals["INTEL_GFX"]
     p_wifi_ac = pvals["WIFI_POWER"]["ac"]
 
-    if rec_freq_cap > 0:
+    if resolved_profile == "gaming" and rec_freq_cap > 0:
+        freq_cap_desc = (
+            f"Chế độ Gaming ổn định nhiệt ({rec_freq_cap} MHz) cho {hw['form_factor_label']} ({hw['cpu_vendor']} {hw['logical_cores']} luồng): "
+            f"giữ ~98–99% FPS & 1% Low mượt mà nhưng cắt đỉnh áp 1.40V để CPU ổn định 78–83°C, tránh tụt xung (thermal throttling)."
+        )
+        freq_cap_optimal = (p_freq_cap is not None and p_freq_cap > 0 and abs(p_freq_cap - rec_freq_cap) <= 200)
+    elif rec_freq_cap > 0:
         freq_cap_desc = (
             f"Điểm ngọt AI ({rec_freq_cap} MHz) tính theo base clock cho {hw['form_factor_label']} ({hw['cpu_vendor']} {hw['logical_cores']} luồng): "
             f"giữ 100% tốc độ đa nhân & FPS nhưng cắt đỉnh áp 1.40V gây nóng 97°C và Thermal Throttling."
@@ -3745,7 +3906,7 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         freq_cap_options.append({"value": mhz, "label": f"{mhz} MHz ({ghz:.1f} GHz{tag})"})
 
     settings = [
-        # Group: nvidia
+        # Group: nvidia (core only — dropped driver-default/placebo tweaks)
         {
             "id": "nv_power_mode", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
             "label": "Chế độ nguồn NVIDIA (Power Management)",
@@ -3759,32 +3920,12 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             ],
         },
         {
-            "id": "nv_optimus", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": nv_ok,
-            "label": "Ưu tiên card rời NVIDIA cho Game (Optimus dGPU Prefer)",
-            "desc": f"Đặt Profile 3D ưu tiên {dgpu_label} cho toàn bộ game, trong khi trình duyệt và app nền đã tách riêng sang {display_mux['igpu_short']}.",
-            "current": _nv_val(0x10F9DC80, 1) == 1 and _nv_val(0x10F9DC81, 1) == 1, "optimal": True,
-            "is_optimal": nv_ok and _nv_val(0x10F9DC80, 1) == 1 and _nv_val(0x10F9DC81, 1) == 1,
-        },
-        {
-            "id": "nv_max_fps", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
-            "label": "Giới hạn FPS tối đa (Max Frame Rate)",
-            "desc": "Không giới hạn FPS ở tầng driver (để game tự do chạy tối đa hoặc theo thiết lập trong từng game).",
-            "current": cur_max_fps, "optimal": 0,
-            "is_optimal": nv_ok and cur_max_fps == 0,
-            "options": _build_fps_options(refresh_hz, rec_fps, cur_max_fps),
-        },
-        {
-            "id": "nv_bg_fps", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
-            "label": "Giới hạn FPS khi ẩn game / Alt-Tab (Background FPS)",
-            "desc": "Tắt giới hạn để không khóa FPS khi Alt-Tab (hoặc chọn 30 FPS nếu muốn hạ nhiệt khi ẩn game).",
-            "current": _nv_val(0x10835016, 0), "optimal": 0,
-            "is_optimal": nv_ok and _nv_val(0x10835016, 0) == 0,
-            "options": [
-                {"value": 0, "label": "Tắt (Không giới hạn - Khuyên dùng)"},
-                {"value": 20, "label": "20 FPS (Siêu mát)"},
-                {"value": 30, "label": "30 FPS"},
-                {"value": 60, "label": "60 FPS"},
-            ],
+            "id": "nv_optimus", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": bool(nv_ok and hw["has_igpu"]),
+            "label": "Ép toàn bộ ứng dụng chạy Card rời NVIDIA (Global Force dGPU)",
+            "desc": f"Nên TẮT (Auto-select) trên laptop có MUX / Advanced Optimus để tự chuyển về {display_mux['igpu_short']} sau khi thoát game (các game đã được khóa riêng sang {dgpu_label} bằng GpuPreference=2).",
+            "current": _nv_val(0x10F9DC80, 0) == 1 and _nv_val(0x10F9DC81, 0) == 1,
+            "optimal": False,
+            "is_optimal": nv_ok and not (_nv_val(0x10F9DC80, 0) == 1 and _nv_val(0x10F9DC81, 0) == 1),
         },
         {
             "id": "nv_low_latency", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": nv_ok,
@@ -3798,42 +3939,11 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "is_optimal": nv_ok and ((_nv_val(0x007BA09E, 0) == 1) if rec_low_latency else (_nv_val(0x007BA09E, 0) == 0)),
         },
         {
-            "id": "nv_tex_quality", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
-            "label": "Texture Filtering - Quality",
-            "desc": "Ưu tiên Performance giúp tăng độ mượt mà không làm xấu hình ảnh rõ rệt.",
-            "current": _nv_val(0x00CE2691, 0), "optimal": 10,
-            "is_optimal": nv_ok and _nv_val(0x00CE2691, 0) in (10, 20),
-            "options": [
-                {"value": 10, "label": "Performance (Khuyên dùng)"},
-                {"value": 0, "label": "Quality (Mặc định)"},
-                {"value": 20, "label": "High Performance"},
-            ],
-        },
-        {
-            "id": "nv_tex_opt", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": nv_ok,
-            "label": "Anisotropic & Trilinear Texture Optimization",
-            "desc": "Bật tối ưu hóa lọc vân bề mặt để tăng FPS miễn phí ở các góc nhìn xa.",
-            "current": _nv_val(0x00E73211, 0) == 1 and _nv_val(0x002ECAF2, 0) == 1, "optimal": True,
-            "is_optimal": nv_ok and _nv_val(0x00E73211, 0) == 1 and _nv_val(0x002ECAF2, 0) == 1,
-        },
-        {
             "id": "nv_refresh_rate", "group": "nvidia", "type": "toggle", "requires_admin": True, "available": nv_ok,
             "label": "Tần số quét ưu tiên cao nhất (Highest Available)",
             "desc": f"Đảm bảo game luôn chạy đúng tần số quét tối đa của màn hình ({hz_label}).",
             "current": _nv_val(0x0064B541, 0) == 1, "optimal": True,
             "is_optimal": nv_ok and _nv_val(0x0064B541, 0) == 1,
-        },
-        {
-            "id": "nv_vsync", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
-            "label": "Vertical Sync (V-Sync Global)",
-            "desc": "Để theo thiết lập từng game (Use 3D app setting) tránh khóa cứng gây tụt FPS hoặc input lag.",
-            "current": _nv_val(0x00A879CF, 1620202130), "optimal": 1620202130,
-            "is_optimal": nv_ok and _nv_val(0x00A879CF, 1620202130) == 1620202130,
-            "options": [
-                {"value": 1620202130, "label": "Theo từng game (Khuyên dùng)"},
-                {"value": 1199655232, "label": "Luôn tắt (Force Off)"},
-                {"value": 138504007, "label": "Luôn bật (Force On)"},
-            ],
         },
 
         # Group: power
@@ -3862,35 +3972,23 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "id": "cpu_boost_dc", "group": "power", "type": "toggle", "requires_admin": True, "available": bool(hw["is_laptop"] and p_boost_dc is not None),
             "label": "Tắt CPU Turbo Boost khi dùng Pin (DC)",
             "desc": (
-                f"Với {hw['form_factor_label']} (chạy iGPU), AI khuyên BẬT để tắt Turbo Boost khi dùng Pin giúp mát máy và tăng thời lượng pin."
+                f"Với chế độ hiện tại trên {hw['form_factor_label']}, AI khuyên BẬT để tắt Turbo Boost khi dùng Pin giúp mát máy và tăng thời lượng pin."
                 if rec_boost_dc
-                else "Với máy có card rời NVIDIA, AI khuyên TẮT mục này để giữ Turbo Boost hoạt động bình thường cả khi dùng Pin."
+                else "Giữ Turbo Boost hoạt động bình thường cả khi dùng Pin để không bị sụt hiệu năng."
             ),
             "current": p_boost_dc == 0, "optimal": rec_boost_dc,
             "is_optimal": (p_boost_dc == 0) if rec_boost_dc else (p_boost_dc is not None and p_boost_dc != 0),
         },
         {
-            "id": "cpu_max_dc", "group": "power", "type": "select", "requires_admin": True, "available": bool(hw["is_laptop"] and p_max_dc is not None),
-            "label": "Giới hạn hiệu năng CPU khi dùng Pin (DC)",
-            "desc": (
-                f"Với {hw['form_factor_label']} (không có card rời), AI khuyên giới hạn 85% khi dùng Pin để tối ưu pin & chống nóng."
-                if rec_max_dc == 85
-                else "Giữ 100% công suất CPU khi dùng Pin (không giới hạn hiệu năng)."
-            ),
-            "current": p_max_dc if p_max_dc is not None else 100, "optimal": rec_max_dc,
-            "is_optimal": p_max_dc == rec_max_dc,
-            "options": [
-                {"value": 75, "label": "75% (Pin lâu nhất)"},
-                {"value": 85, "label": "85%" + (" (AI Khuyên dùng cho Laptop văn phòng)" if rec_max_dc == 85 else "")},
-                {"value": 100, "label": "100% (Không giới hạn" + (" - AI Khuyên dùng)" if rec_max_dc == 100 else ")")},
-            ],
-        },
-        {
             "id": "cpu_core_parking", "group": "power", "type": "toggle", "requires_admin": True, "available": p_core_parking_ac is not None,
             "label": "Tắt ngủ đông nhân CPU khi cắm sạc (Disable Core Parking AC)",
-            "desc": "Giữ 100% số nhân CPU luôn sẵn sàng khi cắm sạc để giảm khựng khung hình (1% Low FPS) và tối ưu phản hồi tức thì.",
-            "current": p_core_parking_ac == 100, "optimal": True,
-            "is_optimal": p_core_parking_ac == 100,
+            "desc": (
+                "Giữ 100% số nhân CPU luôn sẵn sàng khi cắm sạc để giảm khựng khung hình (1% Low FPS) và tối ưu phản hồi tức thì."
+                if rec_core_parking
+                else "Chế độ Siêu Mát / Máy yếu: Cho phép nhân CPU nhàn rỗi đi ngủ để giảm điện năng tiêu thụ và nhiệt độ nền."
+            ),
+            "current": p_core_parking_ac == 100, "optimal": rec_core_parking,
+            "is_optimal": (p_core_parking_ac == 100) if rec_core_parking else (p_core_parking_ac is not None and p_core_parking_ac < 100),
         },
         {
             "id": "pcie_aspm", "group": "power", "type": "toggle", "requires_admin": True, "available": p_aspm["ac"] is not None,
@@ -3899,14 +3997,6 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "current": (p_aspm["ac"] == 0 and p_aspm["dc"] == 2) if hw["is_laptop"] else (p_aspm["ac"] == 0),
             "optimal": True,
             "is_optimal": (p_aspm["ac"] == 0 and p_aspm["dc"] == 2) if hw["is_laptop"] else (p_aspm["ac"] == 0),
-        },
-        {
-            "id": "intel_igpu_power", "group": "power", "type": "toggle", "requires_admin": True,
-            "available": bool(p_igpu["ac"] is not None and "intel" in (display_mux.get("igpu_name") or "").lower()),
-            "label": "Intel iGPU Power Plan (AC Max Perf / Pin Max Battery)",
-            "desc": f"Giúp {igpu_label} mượt ở {hz_label} khi cắm sạc và tiết kiệm điện tối đa khi dùng pin.",
-            "current": p_igpu["ac"] == 2 and p_igpu["dc"] == 0, "optimal": True,
-            "is_optimal": p_igpu["ac"] == 2 and p_igpu["dc"] == 0,
         },
 
         # Group: windows
@@ -3924,9 +4014,9 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         {
             "id": "win_gamemode", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
             "label": "Windows Game Mode",
-            "desc": "Tắt Game Mode để bộ lập lịch hệ điều hành tự điều phối nhân xử lý mát mẻ và ổn định hơn.",
-            "current": game_mode_val == 1, "optimal": False,
-            "is_optimal": game_mode_val == 0,
+            "desc": "BẬT Windows Game Mode giúp kích hoạt bộ lập lịch nhân cho AMD Ryzen X3D & Intel Hybrid, chặn Windows Update chạy ngầm và ổn định 1% Low FPS.",
+            "current": game_mode_val == 1, "optimal": True,
+            "is_optimal": game_mode_val == 1,
         },
         {
             "id": "win_gamedvr", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
@@ -3936,18 +4026,19 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "is_optimal": dvr_cfg == 0 and dvr_cap == 0,
         },
         {
-            "id": "win_vrr", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
+            "id": "win_vrr", "group": "windows", "type": "toggle", "requires_admin": False, "available": vrr_is_on,
             "label": "DirectX Windowed VRR & Flip Optimization",
-            "desc": "Giảm độ trễ và giúp game Borderless Windowed mượt ngang Fullscreen.",
-            "current": "VRROptimizeEnable=1" in dx_global and "SwapEffectUpgradeEnable=1" in dx_global, "optimal": True,
-            "is_optimal": "VRROptimizeEnable=1" in dx_global and "SwapEffectUpgradeEnable=1" in dx_global,
+            "desc": "Phát hiện đang BẬT — khuyên TẮT ngay để tránh xung đột DXGI/MUX gây không bật được Exclusive Fullscreen hoặc treo game DX11 (VALORANT, GTA V).",
+            "current": vrr_is_on,
+            "optimal": False,
+            "is_optimal": not vrr_is_on,
         },
         {
-            "id": "win_transparency", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
-            "label": "Tắt hiệu ứng trong suốt (Transparency) của Windows",
-            "desc": "Giảm đánh thức iGPU/DWM khi mở Start Menu và cửa sổ làm việc.",
-            "current": transparency_val == 0, "optimal": True,
-            "is_optimal": transparency_val == 0,
+            "id": "win_mpo_off", "group": "windows", "type": "toggle", "requires_admin": True, "available": bool(hw["has_nvidia"]), "requires_reboot": True,
+            "label": "Tắt Windows MPO (Chống khựng GPU-Only & màn hình tần số quét cao)",
+            "desc": "Đặt OverlayTestMode=5 giúp loại bỏ hiện tượng khựng khung hình (micro-stutter) khi chạy chế độ NVIDIA GPU Only hoặc màn hình 120Hz–240Hz có app nền/Discord (cần Restart).",
+            "current": mpo_val == 5, "optimal": True,
+            "is_optimal": mpo_val == 5,
         },
         {
             "id": "win_uwp_bg", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
@@ -3970,13 +4061,6 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "current": mmcss_optimal, "optimal": True,
             "is_optimal": mmcss_optimal,
         },
-        {
-            "id": "win_priority_sep", "group": "windows", "type": "toggle", "requires_admin": True, "available": True,
-            "label": "Tối ưu phản hồi cửa sổ đang chơi (Win32PrioritySeparation 0x26)",
-            "desc": "Chia lát cắt CPU ngắn và ưu tiên cao cho ứng dụng/game ở tiền cảnh (Foreground), giảm stutter và input lag.",
-            "current": prio_sep_val == 0x26, "optimal": True,
-            "is_optimal": prio_sep_val == 0x26,
-        },
 
         # Group: network
         {
@@ -3985,13 +4069,6 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "desc": "Đặt NetworkThrottlingIndex=0xFFFFFFFF và SystemResponsiveness=10 để Windows không bóp gói tin game khi đang tải hoặc nghe nhạc.",
             "current": net_throt_optimal, "optimal": True,
             "is_optimal": net_throt_optimal,
-        },
-        {
-            "id": "net_nagle", "group": "network", "type": "toggle", "requires_admin": True, "available": bool(active_ifaces),
-            "label": "Tắt thuật toán gộp gói Nagle (Giảm Ping & Packet Delay)",
-            "desc": "Bật TcpAckFrequency=1 & TCPNoDelay=1 trên card mạng đang kết nối để gửi gói tin game ngay lập tức không chờ gom gói.",
-            "current": nagle_off, "optimal": True,
-            "is_optimal": bool(active_ifaces) and nagle_off,
         },
         {
             "id": "net_tcp_stack", "group": "network", "type": "toggle", "requires_admin": True, "available": bool(netsh_tcp.get("available")),
@@ -4252,18 +4329,541 @@ def _fast_estimate_user_temp_junk(cat: dict, time_budget_sec: float = 1.2) -> di
     }
 
 
+# ==============================================================================
+# MODULE 9: AI SECURITY & THREAT SCANNER (MALWARE, TOKEN STEALER & STEALTH MINER)
+# ==============================================================================
+
+QUARANTINE_DIR = os.path.join(CONFIG_DIR, "Quarantine")
+
+_MINER_EXE_NAMES = {
+    "xmrig", "t-rex", "trex", "nbminer", "gminer", "lolminer", "phoenixminer",
+    "ethminer", "teamredminer", "bzminer", "rigel", "srbminer", "srbminer-multi",
+    "nanominer", "nicehash", "excavator", "cpuminer", "minerd", "ccminer",
+    "claymore", "kawpowminer", "wildrig", "onezerominer", "xmrig-nvidia", "xmrig-cuda",
+}
+
+_MINER_CMD_PATTERNS = re.compile(
+    r"(?:stratum\+tcp://|stratum\+ssl://|stratum2\+tcp://|--donate-level|"
+    r"--algo\s*=?\s*(?:rx/|randomx|ethash|etchash|kawpow|autolykos|cryptonight)|"
+    r"nanopool\.org|2miners\.com|f2pool\.com|ethermine\.org|hiveon\.net|"
+    r"unmineable\.com|supportxmr\.com|herominers\.com)",
+    re.IGNORECASE,
+)
+
+_SYSTEM_MASQUERADE_EXES = {
+    "svchost.exe", "csrss.exe", "lsass.exe", "services.exe", "winlogon.exe",
+    "explorer.exe", "dwm.exe", "taskhostw.exe", "smss.exe", "wininit.exe",
+}
+
+_STEALER_CMD_PATTERNS = re.compile(
+    r"(?:discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot|"
+    r"FromBase64String.*(?:Invoke-Expression|\biex\b)|"
+    r"-enc(?:odedcommand)?\s+[A-Za-z0-9+/=]{40,}|"
+    r"DownloadString\s*\(|(?:Login Data|Local State|Web Data).*leveldb)",
+    re.IGNORECASE,
+)
+
+_SUSPICIOUS_DROPPER_DIRS = (
+    "\\appdata\\local\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+)
+
+_SAFE_GPU_OR_APP_HINTS = (
+    "\\windows\\", "\\program files\\", "\\program files (x86)\\",
+    "discord.exe", "browser.exe", "chrome.exe", "msedge.exe", "brave.exe",
+    "opera.exe", "code.exe", "antigravity", "steam", "epic", "riot",
+    "obs64.exe", "nvidia", "cleanpc", "python.exe", "pythonw.exe",
+    "ipsmonitor.exe", "spotify.exe", "zalo", "telegram.exe",
+)
+
+_SAFE_STARTUP_NAMES = {
+    "cleanpcmaster", "discord", "steam", "onedrive", "spotify",
+    "edge", "msedge", "chrome", "coccoc", "securityhealth",
+    "rtk", "realtek", "nvidia", "igfx", "amd", "idesktop",
+}
+
+_DISCORD_STEALER_KEYWORDS = (
+    "webhook", "discord.com/api/webhooks", "discordapp.com/api/webhooks",
+    "https.request", "http.request", "fetch(", "eval(", "buffer.from",
+    "local state", "login data", "leveldb", "api.telegram.org",
+)
+
+_HOSTS_HIJACK_DOMAINS = (
+    "virustotal.com", "malwarebytes.com", "kaspersky.com", "bitdefender.com",
+    "avast.com", "eset.com", "windowsupdate.com", "microsoft.com",
+)
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+def _get_running_processes_fast() -> list:
+    """Retrieve active processes with PID, name, path, and command line via native Win32 APIs (~10ms)."""
+    procs = []
+    snap = None
+    try:
+        k32 = ctypes.WinDLL("kernel32")
+        nt = ctypes.WinDLL("ntdll")
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        nt.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return procs
+
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        path_buf = ctypes.create_unicode_buffer(1024)
+        cmd_buf = ctypes.create_string_buffer(8192)
+        ret_len = wintypes.ULONG()
+
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                pid = int(pe.th32ProcessID)
+                if pid > 4:
+                    exe_path = ""
+                    cmd_line = ""
+                    hp = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                    if hp:
+                        try:
+                            sz = wintypes.DWORD(1024)
+                            if k32.QueryFullProcessImageNameW(hp, 0, path_buf, ctypes.byref(sz)):
+                                exe_path = path_buf.value
+                            if nt.NtQueryInformationProcess(hp, 60, cmd_buf, 8192, ctypes.byref(ret_len)) == 0:
+                                us = _UNICODE_STRING.from_buffer(cmd_buf)
+                                if us.Buffer and us.Length > 0:
+                                    cmd_line = ctypes.wstring_at(us.Buffer, us.Length // 2)
+                        finally:
+                            k32.CloseHandle(hp)
+                    procs.append({
+                        "pid": pid,
+                        "name": pe.szExeFile,
+                        "path": exe_path,
+                        "cmd": cmd_line,
+                    })
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    except Exception:
+        pass
+    finally:
+        if snap and snap != wintypes.HANDLE(-1).value:
+            try:
+                ctypes.WinDLL("kernel32").CloseHandle(snap)
+            except Exception:
+                pass
+    return procs
+
+
+def _get_nvidia_gpu_pids() -> dict:
+    """Return {pid: process_name} currently holding NVIDIA GPU context via nvidia-smi."""
+    global _nvidia_smi_checked, _nvidia_smi_path
+    if not _nvidia_smi_checked:
+        _nvidia_smi_path = shutil.which("nvidia-smi")
+        _nvidia_smi_checked = True
+    if not _nvidia_smi_path:
+        return {}
+
+    gpu_pids = {}
+    with _nvidia_smi_lock:
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+            res = subprocess.run(
+                [_nvidia_smi_path],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=flags,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout:
+                in_procs = False
+                for line in res.stdout.splitlines():
+                    if "Processes:" in line:
+                        in_procs = True
+                        continue
+                    if not in_procs:
+                        continue
+                    m = re.match(r"^\|\s*\d+\s+\S+\s+\S+\s+(\d+)\s+[CG+]+\s+(.+?)\s+(?:\d+\s*MiB|N/A)\s*\|$", line.strip())
+                    if m:
+                        gpu_pids[int(m.group(1))] = m.group(2).strip()
+        except Exception:
+            pass
+    return gpu_pids
+
+
+def _quarantine_file(file_path: str) -> str:
+    """Safely move a suspicious non-system file into Quarantine so it cannot execute."""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    norm = os.path.normcase(os.path.abspath(file_path))
+    windir_norm = os.path.normcase(os.path.abspath(_WINDIR))
+    if norm.startswith(windir_norm + os.sep):
+        return ""
+    os.makedirs(QUARANTINE_DIR, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.basename(file_path)
+    dst = os.path.join(QUARANTINE_DIR, f"{ts}_{base}.quarantine")
+    shutil.move(file_path, dst)
+    return dst
+
+
+def scan_security_threats() -> dict:
+    """AI Threat Scanner: detect malware, Discord/browser token stealers, and stealth GPU/CPU miners."""
+    t0 = time.perf_counter()
+    threats = []
+    seen_ids = set()
+
+    def _add_threat(item: dict):
+        if item["id"] not in seen_ids:
+            seen_ids.add(item["id"])
+            threats.append(item)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_procs = pool.submit(_get_running_processes_fast)
+        f_gpu = pool.submit(_get_nvidia_gpu_pids)
+        procs = f_procs.result()
+        gpu_pids = f_gpu.result()
+
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    windir_low = os.path.normcase(os.path.abspath(_WINDIR))
+
+    # Detectors A, B, C2: Process behavior, masquerading, cryptominers, stealer command lines
+    for p in procs:
+        pid = p["pid"]
+        if pid in (my_pid, parent_pid):
+            continue
+        name = p["name"]
+        name_low = name.lower()
+        stem = os.path.splitext(name_low)[0]
+        path = p["path"]
+        path_low = os.path.normcase(path) if path else ""
+        cmd = p["cmd"]
+        cmd_low = cmd.lower()
+
+        # Skip CleanPC's own Win32_Process inspection PowerShell
+        if name_low == "powershell.exe" and "win32_process" in cmd_low and "convertto-json" in cmd_low:
+            continue
+
+        # A1. Known Cryptominer executable or mining pool command line
+        if stem in _MINER_EXE_NAMES or (cmd and _MINER_CMD_PATTERNS.search(cmd)):
+            _add_threat({
+                "id": f"threat_kill:{pid}:{path or name}",
+                "action_type": "threat_kill",
+                "pid": pid,
+                "exe_path": path,
+                "severity": "high",
+                "category": "Đào Coin GPU/CPU Ẩn",
+                "title": f"Phát hiện tiến trình đào coin ẩn: {name} (PID {pid})",
+                "current_label": path or cmd[:90] or name,
+                "recommended_label": "Diệt tiến trình & Cách ly tệp (Quarantine)",
+                "reason": "Tiến trình khớp chữ ký phần mềm đào coin hoặc kết nối pool đào tiền ảo (stratum/RandomX/Ethash), gây hao GPU/CPU và giật lag nặng.",
+                "requires_admin": False,
+            })
+            continue
+
+        # B. System process masquerading outside C:\Windows
+        if name_low in _SYSTEM_MASQUERADE_EXES and path_low and not path_low.startswith(windir_low + os.sep):
+            _add_threat({
+                "id": f"threat_kill:{pid}:{path}",
+                "action_type": "threat_kill",
+                "pid": pid,
+                "exe_path": path,
+                "severity": "high",
+                "category": "Mã Độc Giả Mạo Hệ Thống",
+                "title": f"Tiến trình giả mạo tệp hệ thống Windows: {name} (PID {pid})",
+                "current_label": path,
+                "recommended_label": "Diệt tiến trình & Cách ly ngay",
+                "reason": f"Tệp hệ thống {name} hợp lệ chỉ được chạy từ {windir_low}, nhưng tiến trình này đang chạy từ thư mục lạ (dấu hiệu Trojan/Miner giả dạng).",
+                "requires_admin": False,
+            })
+            continue
+
+        # C2. Token stealer / encoded PowerShell / webhook exfiltration command lines
+        if cmd and "cleanpc" not in cmd_low and _STEALER_CMD_PATTERNS.search(cmd):
+            _add_threat({
+                "id": f"threat_kill:{pid}:{path or name}",
+                "action_type": "threat_kill",
+                "pid": pid,
+                "exe_path": path,
+                "severity": "high",
+                "category": "Mã Đánh Cắp Token / Script Độc Hại",
+                "title": f"Phát hiện script nghi đánh cắp token / mã hóa ẩn: {name} (PID {pid})",
+                "current_label": cmd[:110],
+                "recommended_label": "Diệt tiến trình & Cách ly tệp nguồn",
+                "reason": "Dòng lệnh chứa dấu hiệu giải mã payload ẩn (-EncodedCommand / IEX) hoặc gửi dữ liệu qua Discord Webhook / Telegram Bot / đọc DB trình duyệt.",
+                "requires_admin": False,
+            })
+            continue
+
+        # A2. Unknown GPU-consuming process running from high-risk dropper folders
+        if pid in gpu_pids and path_low:
+            is_safe = any(h in path_low or h in name_low for h in _SAFE_GPU_OR_APP_HINTS)
+            in_dropper = any(d in path_low for d in _SUSPICIOUS_DROPPER_DIRS)
+            if in_dropper and not is_safe:
+                _add_threat({
+                    "id": f"info:threat_gpu:{pid}",
+                    "action_type": "advisory",
+                    "pid": pid,
+                    "exe_path": path,
+                    "severity": "high",
+                    "category": "Đào Coin GPU Ẩn",
+                    "title": f"Tiến trình lạ đang dùng card rời từ thư mục tạm: {name} (PID {pid})",
+                    "current_label": path,
+                    "recommended_label": "Kiểm tra & Dừng nếu không phải phần mềm bạn cài",
+                    "reason": "Ứng dụng đang chiếm ngữ cảnh GPU NVIDIA trực tiếp từ thư mục Temp/Public không rõ nguồn gốc, có nguy cơ đào coin ẩn gây tụt FPS.",
+                    "requires_admin": False,
+                })
+
+    # Detector C1: Discord Desktop Core client injection (Token Stealer)
+    discord_checked = 0
+    if _LOCALAPPDATA:
+        pattern = os.path.join(_LOCALAPPDATA, "Discord*", "app-*", "modules", "discord_desktop_core*", "discord_desktop_core", "index.js")
+        for idx_path in glob.glob(pattern):
+            discord_checked += 1
+            try:
+                sz = os.path.getsize(idx_path)
+                with open(idx_path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read(8192)
+                low_c = content.lower()
+                is_clean_stub = (sz <= 160 and "core.asar" in low_c and not any(k in low_c for k in _DISCORD_STEALER_KEYWORDS))
+                if not is_clean_stub and (sz > 160 or any(k in low_c for k in _DISCORD_STEALER_KEYWORDS)):
+                    _add_threat({
+                        "id": f"threat_discord_fix:{idx_path}",
+                        "action_type": "threat_discord_fix",
+                        "exe_path": idx_path,
+                        "severity": "high",
+                        "category": "Mã Đánh Cắp Token",
+                        "title": "Phát hiện mã tiêm nhiễm đánh cắp Token trong Discord (discord_desktop_core)",
+                        "current_label": f"{idx_path} ({sz} bytes - đã bị sửa đổi)",
+                        "recommended_label": "Cách ly mã độc & Khôi phục index.js sạch",
+                        "reason": "Tệp khởi chạy lõi Discord bị chèn mã lạ (vượt chuẩn stub core.asar), thường dùng để đánh cắp token tài khoản khi đăng nhập.",
+                        "requires_admin": False,
+                    })
+            except OSError:
+                pass
+
+    # Detector D: Suspicious Startup Persistence (Registry Run + Startup Folder)
+    startup_checked = 0
+    import winreg
+    for hive_name, hive_root in [("HKCU", winreg.HKEY_CURRENT_USER), ("HKLM", winreg.HKEY_LOCAL_MACHINE)]:
+        try:
+            with winreg.OpenKey(hive_root, REG_RUN_KEY, 0, winreg.KEY_READ) as rk:
+                idx = 0
+                while True:
+                    try:
+                        val_name, val_data, _ = winreg.EnumValue(rk, idx)
+                        idx += 1
+                        startup_checked += 1
+                        vn_low = str(val_name).lower()
+                        vd_str = str(val_data or "")
+                        vd_low = vd_str.lower()
+                        if any(s in vn_low or s in vd_low for s in _SAFE_STARTUP_NAMES):
+                            continue
+                        bad_loc = any(d in vd_low for d in _SUSPICIOUS_DROPPER_DIRS)
+                        bad_script = bool(re.search(r"\b(?:mshta|wscript|cscript)\b|(?:\.vbs|\.hta|\.jse?)\b", vd_low)) and (
+                            "\\appdata\\" in vd_low or "\\temp\\" in vd_low or "http" in vd_low
+                        )
+                        bad_ps = "powershell" in vd_low and bool(re.search(r"-enc|\biex\b|downloadstring|-w\s+hidden", vd_low))
+                        if bad_loc or bad_script or bad_ps:
+                            _add_threat({
+                                "id": f"threat_startup_remove:{hive_name}:{val_name}",
+                                "action_type": "threat_startup_remove",
+                                "hive": hive_name,
+                                "entry_name": str(val_name),
+                                "startup_cmd": vd_str,
+                                "severity": "high",
+                                "category": "Mã Độc Khởi Động Ngầm",
+                                "title": f"Mục tự khởi động đáng ngờ ({hive_name}\\Run): {val_name}",
+                                "current_label": vd_str[:110],
+                                "recommended_label": "Gỡ bỏ khỏi Startup & Ghi nhật ký cách ly",
+                                "reason": "Mục khởi động chạy từ thư mục tạm hoặc thực thi script ẩn (mshta/wscript/PowerShell mã hóa), thường dùng để hồi sinh mã độc sau khi khởi động lại.",
+                                "requires_admin": (hive_name == "HKLM"),
+                            })
+                    except OSError:
+                        break
+        except OSError:
+            pass
+
+    appdata_roaming = os.environ.get("APPDATA", "")
+    if appdata_roaming:
+        startup_dir = os.path.join(appdata_roaming, r"Microsoft\Windows\Start Menu\Programs\Startup")
+        if os.path.isdir(startup_dir):
+            try:
+                for entry in os.scandir(startup_dir):
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    startup_checked += 1
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext in (".vbs", ".vbe", ".js", ".jse", ".hta", ".ps1", ".bat", ".cmd"):
+                        _add_threat({
+                            "id": f"threat_startup_remove:FOLDER:{entry.name}",
+                            "action_type": "threat_startup_remove",
+                            "hive": "FOLDER",
+                            "entry_name": entry.name,
+                            "startup_file": entry.path,
+                            "severity": "high",
+                            "category": "Mã Độc Khởi Động Ngầm",
+                            "title": f"Tệp script tự chạy đáng ngờ trong Startup: {entry.name}",
+                            "current_label": entry.path,
+                            "recommended_label": "Chuyển tệp vào thư mục Cách ly (Quarantine)",
+                            "reason": "Tệp script (.vbs/.js/.hta/.ps1/.bat) nằm trực tiếp trong thư mục Startup có nguy cơ thực thi mã độc ngầm mỗi lần mở máy.",
+                            "requires_admin": False,
+                        })
+            except OSError:
+                pass
+
+    # Detector E: Defender Broad Exclusion Tampering & Hosts Hijack (advisory)
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths", 0, winreg.KEY_READ) as dk:
+            idx = 0
+            while True:
+                try:
+                    excl_path, _, _ = winreg.EnumValue(dk, idx)
+                    idx += 1
+                    norm_e = str(excl_path).strip().lower().rstrip("\\")
+                    if norm_e in ("c:", "d:", "c:\\users", "%temp%", "%appdata%"):
+                        _add_threat({
+                            "id": f"info:threat_defender_excl:{norm_e}",
+                            "action_type": "advisory",
+                            "severity": "high",
+                            "category": "Cảnh Báo Tampering Defender",
+                            "title": f"Windows Defender đang bị loại trừ toàn bộ thư mục rộng ({excl_path})",
+                            "current_label": str(excl_path),
+                            "recommended_label": "Mở Windows Security để xóa loại trừ đáng ngờ",
+                            "reason": "Mã độc thường thêm C:\\ hoặc %APPDATA% vào danh sách loại trừ của Defender để ẩn mình không bị quét.",
+                            "requires_admin": False,
+                        })
+                except OSError:
+                    break
+    except OSError:
+        pass
+
+    hosts_path = os.path.join(_WINDIR, r"System32\drivers\etc\hosts")
+    if os.path.isfile(hosts_path):
+        try:
+            with open(hosts_path, "r", encoding="utf-8", errors="ignore") as hf:
+                for line in hf:
+                    clean_l = line.split("#", 1)[0].strip().lower()
+                    if not clean_l:
+                        continue
+                    if (clean_l.startswith("127.0.0.1") or clean_l.startswith("0.0.0.0")) and any(dom in clean_l for dom in _HOSTS_HIJACK_DOMAINS):
+                        _add_threat({
+                            "id": "info:threat_hosts_hijack",
+                            "action_type": "advisory",
+                            "severity": "high",
+                            "category": "Chặn Tên Miền Bảo Mật (Hosts)",
+                            "title": "Tệp hosts Windows đang chặn truy cập trang bảo mật / cập nhật",
+                            "current_label": clean_l[:100],
+                            "recommended_label": "Kiểm tra & xóa dòng chặn trong System32\\drivers\\etc\\hosts",
+                            "reason": "Mã độc thường sửa tệp hosts để chặn phần mềm diệt virus hoặc trang tải công cụ bảo mật.",
+                            "requires_admin": False,
+                        })
+                        break
+        except OSError:
+            pass
+
+    return {
+        "status": "clean" if not threats else "threats_found",
+        "threats_count": len(threats),
+        "findings": threats,
+        "scanned": {
+            "processes": len(procs),
+            "gpu_processes": len(gpu_pids),
+            "discord_modules": discord_checked,
+            "startup_entries": startup_checked,
+        },
+        "scan_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def remediate_security_threat(finding: dict) -> str:
+    """Safely terminate, quarantine, and clean a detected threat finding."""
+    atype = finding.get("action_type", "")
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+
+    if atype == "threat_kill":
+        pid = int(finding.get("pid") or 0)
+        exe_path = finding.get("exe_path") or ""
+        if pid > 4 and pid != os.getpid():
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=flags, timeout=5)
+        low_p = exe_path.lower()
+        if exe_path and os.path.isfile(exe_path) and (
+            any(d in low_p for d in _SUSPICIOUS_DROPPER_DIRS) or "\\appdata\\" in low_p
+        ):
+            _quarantine_file(exe_path)
+        return f"Đã dừng tiến trình (PID {pid}) và cách ly tệp nếu nằm ở vùng rủi ro."
+
+    if atype == "threat_discord_fix":
+        idx_path = finding.get("exe_path") or ""
+        if not idx_path or not os.path.isfile(idx_path):
+            raise FileNotFoundError(f"Không tìm thấy tệp Discord: {idx_path}")
+        _quarantine_file(idx_path)
+        with open(idx_path, "w", encoding="utf-8") as f:
+            f.write("module.exports = require('./core.asar');\n")
+        return "Đã cách ly mã tiêm nhiễm và khôi phục tệp index.js sạch cho Discord."
+
+    if atype == "threat_startup_remove":
+        hive = finding.get("hive", "")
+        entry_name = finding.get("entry_name", "")
+        if hive == "FOLDER":
+            fp = finding.get("startup_file", "")
+            if fp and os.path.isfile(fp):
+                _quarantine_file(fp)
+            return f"Đã cách ly script khởi động: {entry_name}"
+        import winreg
+        root = winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+        with winreg.OpenKey(root, REG_RUN_KEY, 0, winreg.KEY_SET_VALUE) as rk:
+            winreg.DeleteValue(rk, entry_name)
+        os.makedirs(QUARANTINE_DIR, exist_ok=True)
+        with open(os.path.join(QUARANTINE_DIR, "startup_removed.log"), "a", encoding="utf-8") as lf:
+            lf.write(f"[{datetime.datetime.now().isoformat()}] {hive}\\{entry_name} = {finding.get('startup_cmd', '')}\n")
+        return f"Đã gỡ mục khởi động đáng ngờ: {entry_name}"
+
+    raise ValueError(f"Unknown threat remediation action: {atype}")
+
+
 def analyze_system_ai(ai_profile: str = None) -> dict:
-    """AI-assisted hardware profiling & diagnostic scanner returning actionable optimization findings."""
+    """AI-assisted hardware profiling, security threat scan & diagnostic scanner returning actionable findings."""
     if ai_profile in _VALID_AI_PROFILES:
         save_settings({"ai_profile": ai_profile})
     resolved_profile = _resolve_ai_profile(ai_profile)
 
     user_temp_cat = next((c for c in JUNK_CATEGORIES if c["id"] == "user_temp"), None)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         f_tuning = pool.submit(get_system_tuning_status, resolved_profile)
         f_temp = pool.submit(_fast_estimate_user_temp_junk, user_temp_cat)
+        f_sec = pool.submit(scan_security_threats)
         tuning = f_tuning.result()
         temp_scan = f_temp.result()
+        security_scan = f_sec.result()
 
     hw = tuning["hardware_profile"]
     display_mux = tuning["display_mux"]
@@ -4285,7 +4885,8 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
     }
     high_priority_ids = {
         "cpu_freq_cap", "nv_optimus", "win_hags", "nv_power_mode",
-        "cpu_boost_ac", "net_throttling", "net_nagle", "win_mmcss_games", "cpu_core_parking",
+        "cpu_boost_ac", "win_gamemode", "win_gamedvr", "win_vrr", "win_mpo_off",
+        "net_throttling", "win_mmcss_games", "cpu_core_parking",
     }
 
     # 1. Scan all tuning settings
@@ -4412,35 +5013,46 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
             "requires_admin": False,
         })
 
-    if (
-        telemetry.get("available")
-        and telemetry.get("util_pct") is not None
-        and telemetry["util_pct"] < 10
-        and telemetry.get("clock_mhz")
-        and telemetry["clock_mhz"] > 1000
-        and (telemetry.get("mem_used_mb") or 0) >= 150
-        and (telemetry.get("temp_c") is None or telemetry["temp_c"] >= 50)
-    ):
-        findings.append({
-            "id": "info:gpu_idle_p0",
-            "action_type": "advisory",
-            "severity": "medium",
-            "category": "Trạng thái nguồn GPU",
-            "title": f"GPU đang kẹt xung cao khi nhàn rỗi ({telemetry['clock_mhz']:.0f} MHz @ {telemetry['util_pct']:.0f}%)",
-            "current_label": f"{telemetry['clock_mhz']:.0f} MHz ({telemetry.get('pstate', '-')})",
-            "recommended_label": "Hạ xung nghỉ P8 (<400 MHz)",
-            "reason": "Card rời đang giữ xung cao dù tải dưới 10%. Hãy giữ chế độ nguồn NVIDIA Normal, tách trình duyệt sang iGPU hoặc đóng ứng dụng 3D chạy ngầm.",
-            "requires_admin": False,
-        })
+    def _is_stuck_idle_p0(t: dict) -> bool:
+        return bool(
+            t.get("available")
+            and t.get("util_pct") is not None
+            and t["util_pct"] < 10
+            and t.get("clock_mhz")
+            and t["clock_mhz"] > 1000
+            and (t.get("mem_used_mb") or 0) >= 150
+            and (t.get("temp_c") is None or t["temp_c"] >= 50)
+            and (t.get("power_w") is None or t["power_w"] >= 22.0)
+        )
+
+    if _is_stuck_idle_p0(telemetry):
+        time.sleep(0.5)
+        tele_confirm = _get_nvidia_telemetry()
+        if _is_stuck_idle_p0(tele_confirm):
+            findings.append({
+                "id": "info:gpu_idle_p0",
+                "action_type": "advisory",
+                "severity": "medium",
+                "category": "Trạng thái nguồn GPU",
+                "title": f"GPU đang kẹt xung cao khi nhàn rỗi ({tele_confirm['clock_mhz']:.0f} MHz @ {tele_confirm['util_pct']:.0f}%)",
+                "current_label": f"{tele_confirm['clock_mhz']:.0f} MHz ({tele_confirm.get('pstate', '-')})",
+                "recommended_label": "Hạ xung nghỉ P8 (<400 MHz)",
+                "reason": "Card rời đang giữ xung cao liên tục dù tải dưới 10%. Hãy giữ chế độ nguồn NVIDIA Normal, tách trình duyệt sang iGPU hoặc đóng ứng dụng 3D chạy ngầm.",
+                "requires_admin": False,
+            })
+
+    sec_findings = security_scan.get("findings") or []
+    findings.extend(sec_findings)
 
     sev_rank = {"high": 0, "medium": 1, "low": 2}
-    findings.sort(key=lambda f: sev_rank.get(f["severity"], 9))
+    findings.sort(key=lambda f: (0 if str(f.get("action_type", "")).startswith("threat_") else 1, sev_rank.get(f["severity"], 9)))
 
     if not findings:
         health_score = 100
     else:
         non_setting_penalty = sum(
-            8 if f["severity"] == "high" else (4 if f["severity"] == "medium" else 2)
+            15 if str(f.get("action_type", "")).startswith("threat_")
+            else (8 if f["severity"] == "high" else (4 if f["severity"] == "medium" else 2))
             for f in findings
             if f["action_type"] != "setting"
         )
@@ -4448,9 +5060,15 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
 
     hz_str = f"{tuning['display_hz']}Hz" if tuning["display_hz"] else "chuẩn"
     hw_intro = f"Đã nhận diện: {hw['form_factor_label']} • {hw['cpu_name']} • {dgpu_label} • Màn hình {hz_str}."
+    sec_count = security_scan.get("threats_count", 0)
+    sec_tag = (
+        f" 🚨 PHÁT HIỆN {sec_count} mối đe dọa bảo mật (mã độc/token/đào coin)!"
+        if sec_count > 0
+        else " 🛡️ Bảo mật sạch (0 mã độc, 0 đánh cắp token, 0 đào coin GPU)."
+    )
     if not findings:
         ai_summary = (
-            f"{hw_intro} Tuyệt vời! Toàn bộ cấu hình CPU, GPU, phân luồng game/app nền, RAM và rác hệ thống đều đang ở trạng thái tối ưu nhất (100/100 điểm)."
+            f"{hw_intro}{sec_tag} Toàn bộ cấu hình CPU, GPU, phân luồng game/app nền, mạng, RAM và rác hệ thống đều đang ở trạng thái tối ưu nhất (100/100 điểm)."
         )
     else:
         high_n = sum(1 for f in findings if f["severity"] == "high")
@@ -4464,7 +5082,7 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
         if low_n:
             parts.append(f"{low_n} điểm nhẹ")
         ai_summary = (
-            f"{hw_intro} AI phát hiện {len(findings)} điểm cần xử lý ({', '.join(parts)}). "
+            f"{hw_intro}{sec_tag} AI phát hiện {len(findings)} điểm cần xử lý ({', '.join(parts)}). "
             f"Bạn có thể giữ nguyên tích chọn và bấm \"Tối Ưu Ngay Các Điểm Tìm Ra\" để xử lý tự động."
         )
 
@@ -4477,6 +5095,7 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
         "display_mux": display_mux,
         "telemetry": telemetry,
         "memory": mem,
+        "security": security_scan,
         "temp_junk_bytes": temp_scan["total_bytes"],
         "temp_junk_formatted": temp_scan["total_formatted"],
         "health_score": health_score,
@@ -4534,6 +5153,8 @@ def apply_ai_recommendations(finding_ids: list = None, ai_profile: str = None) -
                 memory_daemon.update_config(enabled=True, threshold_pct=75.0)
             elif fid == "action:clear_dgpu_only_igpu_conflicts":
                 _clear_conflicting_igpu_prefs()
+            elif fid.startswith("threat_"):
+                remediate_security_threat(f)
             applied_titles.append(f["title"])
         except Exception as e:
             errors.append(f"{f['title']}: {e}")
@@ -4644,6 +5265,7 @@ def restore_tuning_defaults() -> dict:
             ("MmcssPriority", "mmcss_games", "Priority"),
             ("Win32PrioritySeparation", "prio_ctrl", "Win32PrioritySeparation"),
             ("DODownloadMode", "delivery_opt", "DODownloadMode"),
+            ("OverlayTestMode", "dwm", "OverlayTestMode"),
         ]:
             if b_key not in reg:
                 continue
@@ -4770,6 +5392,7 @@ def restore_tuning_defaults() -> dict:
             ("edge_policy", "StartupBoostEnabled"),
             ("chrome_policy", "BackgroundModeEnabled"),
             ("delivery_opt", "DODownloadMode"),
+            ("dwm", "OverlayTestMode"),
         ]:
             try:
                 _reg_delete_value(pk, name)
