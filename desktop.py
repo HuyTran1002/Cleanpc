@@ -165,9 +165,9 @@ def _set_webview_suspended(suspended: bool):
         native = getattr(main_window, 'native', None)
         if not native:
             return
-        from System import Action
+        from System import Action  # type: ignore[import-not-found]
         try:
-            import Microsoft.Web.WebView2.Core as wv2core
+            import Microsoft.Web.WebView2.Core as wv2core  # type: ignore[import-not-found]
             low_lvl = getattr(wv2core.CoreWebView2MemoryUsageTargetLevel, 'Low', None)
             norm_lvl = getattr(wv2core.CoreWebView2MemoryUsageTargetLevel, 'Normal', None)
         except Exception:
@@ -292,6 +292,14 @@ def force_quit_application(icon=None, item=None):
     """Completely exit the application."""
     global tray_icon, main_window
     force_quit_flag[0] = True
+    try:
+        cleaner_core.mux_daemon.stop()
+    except Exception:
+        pass
+    try:
+        cleaner_core.memory_daemon.stop()
+    except Exception:
+        pass
     if tray_icon:
         try:
             tray_icon.stop()
@@ -303,6 +311,9 @@ def force_quit_application(icon=None, item=None):
     except Exception:
         pass
     threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
+
+
+cleaner_core.set_app_exit_callback(force_quit_application)
 
 def tray_monitor_loop():
     """Background daemon thread updating RAM percentage on the Tray icon."""

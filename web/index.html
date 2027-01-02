@@ -114,13 +114,24 @@
 
       <div class="sidebar-footer">
         <div style="font-size: 0.78rem; color: var(--text-dim); text-align: center;">
-          CleanPC Master v1.0 Pro<br>Thiết kế cho Windows 11 & 10
+          CleanPC Master v2.6.0<br>Thiết kế cho Windows 11 & 10
         </div>
+        <button type="button" id="btn-check-update" class="btn-update-link">🔄 Kiểm tra cập nhật</button>
       </div>
     </nav>
 
     <!-- Main Content Area -->
     <main class="content-area">
+      <div id="app-update-banner" class="app-update-banner" style="display:none;">
+        <div class="app-update-banner-text">
+          <strong id="app-update-title">Có phiên bản mới!</strong>
+          <span id="app-update-notes"></span>
+        </div>
+        <div class="app-update-banner-actions">
+          <button type="button" id="btn-apply-update" class="btn btn-primary btn-sm">⬇️ Cập Nhật &amp; Mở Lại Ngay</button>
+          <button type="button" id="btn-dismiss-update" class="btn btn-secondary btn-sm">Để sau</button>
+        </div>
+      </div>
 
       <!-- ===================================================================
            TAB 1: TỔNG QUAN & DỌN NHANH (DASHBOARD)
@@ -807,6 +818,13 @@
           <div id="ai-security-strip" class="ai-security-strip">
             <span id="ai-security-status" class="ai-security-status">🛡️ Bảo mật AI: Sẵn sàng quét mã độc, đánh cắp token &amp; đào coin GPU ẩn</span>
             <span id="ai-security-meta" class="ai-security-meta"></span>
+          </div>
+          <div id="ai-automux-strip" class="ai-security-strip" style="display:none;margin-top:8px;">
+            <span id="ai-automux-status" class="ai-security-status">🤖 Auto-MUX AI: Tự động tối ưu phân luồng GPU mỗi khi chuyển card</span>
+            <label class="switch" title="Tự động tối ưu phân luồng app/game mỗi khi chuyển Optimus ↔ GPU Only">
+              <input type="checkbox" id="toggle-ai-automux" checked>
+              <span class="slider-toggle"></span>
+            </label>
           </div>
           <div id="ai-diagnostic-summary" class="ai-diag-summary">
             Nhấn <strong>"AI Quét &amp; Phân Tích"</strong> để AI tự động kiểm tra CPU, GPU, phân luồng Game/iGPU, RAM

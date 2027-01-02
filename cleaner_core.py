@@ -551,9 +551,9 @@ JUNK_CATEGORIES = [
     {
         "id": "directx_cache",
         "name": "Bộ nhớ đệm Đồ họa (DirectX & Shader Cache)",
-        "description": "Bộ nhớ đệm shader đồ họa GPU (NVIDIA, AMD, Intel, D3D). Giúp làm sạch dữ liệu render cũ.",
+        "description": "Bộ nhớ đệm shader đồ họa GPU (NVIDIA, AMD, Intel, D3D). Mặc định bỏ chọn để tránh game DX12 (như GTA VI) phải biên dịch lại shader gây khựng.",
         "safety": "high",
-        "default_checked": True,
+        "default_checked": False,
         "paths": [
             os.path.join(_LOCALAPPDATA, 'D3DSCache') if _LOCALAPPDATA else '',
             os.path.join(_LOCALAPPDATA, r'NVIDIA\DXCache') if _LOCALAPPDATA else '',
@@ -1613,7 +1613,7 @@ def _get_known_game_exes() -> set:
             return _known_game_exes_cache
 
     safe_2d = globals().get("_SAFE_IGPU_OFFLOAD_EXES", set())
-    games = set()
+    games = {"larp_vi.exe", "hustler.exe", "game_scarlett_master.exe"}
     try:
         import winreg
         try:
@@ -1808,6 +1808,7 @@ def clean_memory(
     """
     before = get_memory_status()
     foreground_pid = get_foreground_process_id() if skip_foreground else 0
+    gaming_active = is_gaming_or_fullscreen() if skip_foreground else False
     current_pid = os.getpid()
 
     # Enable privileges required for ntdll system memory list commands
@@ -1837,7 +1838,7 @@ def clean_memory(
                 cmd_fm = ctypes.c_int(1)
                 _NtSetSystemInformation(80, ctypes.byref(cmd_fm), ctypes.sizeof(cmd_fm))
 
-            if purge_standby:
+            if purge_standby and not gaming_active:
                 cmd_ps = ctypes.c_int(2)
                 res_ps = _NtSetSystemInformation(80, ctypes.byref(cmd_ps), ctypes.sizeof(cmd_ps))
                 if res_ps == 0:
@@ -1876,14 +1877,15 @@ def clean_memory(
         except Exception as e:
             print(f"[Warning] EnumProcesses trim: {e}")
 
-    # 3. Clear System File Cache Size if supported
-    try:
-        SetSystemFileCacheSize = getattr(_kernel32, 'SetSystemFileCacheSize', None)
-        if SetSystemFileCacheSize:
-            SetSystemFileCacheSize.argtypes = [ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
-            SetSystemFileCacheSize(-1, -1, 0)
-    except Exception:
-        pass
+    # 3. Clear System File Cache Size if supported (skip while gaming to preserve DirectStorage cache)
+    if not gaming_active:
+        try:
+            SetSystemFileCacheSize = getattr(_kernel32, 'SetSystemFileCacheSize', None)
+            if SetSystemFileCacheSize:
+                SetSystemFileCacheSize.argtypes = [ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+                SetSystemFileCacheSize(-1, -1, 0)
+        except Exception:
+            pass
 
     # Give OS a moment to update counters
     time.sleep(0.1)
@@ -2048,6 +2050,7 @@ DEFAULT_SETTINGS = {
     "skip_foreground": True,
     "start_with_windows": False,
     "ai_profile": "balanced",
+    "auto_mux_optimize": True,
 }
 
 _VALID_AI_PROFILES = ("balanced", "gaming", "cool_low_spec")
@@ -2563,6 +2566,7 @@ _NVIDIA_PROFILE_KEYS = {
     "nv_tex_trilinear": 0x002ECAF2,
     "nv_refresh_rate": 0x0064B541,
     "nv_vsync": 0x00A879CF,
+    "nv_shader_cache": 0x00AC8497,
 }
 
 _POWER_SETTING_GUIDS = {
@@ -2675,7 +2679,63 @@ def _run_powercfg(args: list, timeout: int = 5) -> str:
 
 
 def _query_powercfg_all() -> dict:
-    """Parse current active scheme name and AC/DC values for tracked power settings in one call."""
+    """Read active power scheme name and AC/DC indices via native powrprof.dll (~4ms), falling back to powercfg."""
+    try:
+        import uuid
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        def _to_guid(s: str) -> _GUID:
+            u = uuid.UUID(s)
+            g = _GUID()
+            g.Data1, g.Data2, g.Data3 = u.fields[0], u.fields[1], u.fields[2]
+            g.Data4 = (ctypes.c_ubyte * 8)(*u.bytes[8:])
+            return g
+
+        sub_alias = {
+            "SUB_PROCESSOR": "54533251-82be-4824-96c1-47b60b740d00",
+            "SUB_PCIEXPRESS": "501a4d13-42af-4429-9fd1-a8218c268e20",
+        }
+        pp = ctypes.WinDLL("powrprof.dll")
+        k32 = ctypes.WinDLL("kernel32.dll")
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+
+        sp = ctypes.c_void_p()
+        if pp.PowerGetActiveScheme(None, ctypes.byref(sp)) == 0 and sp.value:
+            try:
+                scheme_name = "Balanced"
+                sz = ctypes.c_uint32(0)
+                pp.PowerReadFriendlyName(None, sp, None, None, None, ctypes.byref(sz))
+                if sz.value >= 2:
+                    buf = ctypes.create_unicode_buffer(max(1, sz.value // 2))
+                    if pp.PowerReadFriendlyName(None, sp, None, None, buf, ctypes.byref(sz)) == 0 and buf.value:
+                        scheme_name = buf.value.strip()
+
+                values = {}
+                for key, (sub, guid) in _POWER_SETTING_GUIDS.items():
+                    sg = _to_guid(sub_alias.get(sub, sub))
+                    gg = _to_guid(guid)
+                    ac = ctypes.c_uint32(0)
+                    dc = ctypes.c_uint32(0)
+                    rc_ac = pp.PowerReadACValueIndex(None, sp, ctypes.byref(sg), ctypes.byref(gg), ctypes.byref(ac))
+                    rc_dc = pp.PowerReadDCValueIndex(None, sp, ctypes.byref(sg), ctypes.byref(gg), ctypes.byref(dc))
+                    values[key] = {
+                        "ac": int(ac.value) if rc_ac == 0 else None,
+                        "dc": int(dc.value) if rc_dc == 0 else None,
+                    }
+                return {"scheme_name": scheme_name, "values": values}
+            finally:
+                k32.LocalFree(sp)
+    except Exception:
+        pass
+
     out = _run_powercfg(["/qh", "SCHEME_CURRENT"], timeout=6)
     scheme_name = "Balanced"
     m_scheme = re.search(r"Power Scheme GUID:\s*[0-9a-fA-F-]+\s*\((.+?)\)", out)
@@ -2977,6 +3037,7 @@ _SAFE_IGPU_OFFLOAD_EXES = {
     "chrome.exe", "msedge.exe", "browser.exe", "brave.exe", "opera.exe",
     "code.exe", "antigravity.exe", "idman.exe", "idmlite.exe",
     "discord.exe", "msedgewebview2.exe", "steamwebhelper.exe",
+    "nicg mod launcher.exe",
 }
 
 
@@ -3002,6 +3063,23 @@ def _discover_offload_apps() -> list:
     for label, path in static_candidates:
         if path and os.path.isfile(path):
             found[path.lower()] = (label, path)
+
+    # Dynamically detect NicG Mod Launcher across available fixed drives & standard folders
+    nicg_rel = os.path.join("NG Launcher", "App", "NicG Mod Launcher", "NicG Mod Launcher.exe")
+    nicg_bases = [local_app, prog_files, prog_x86]
+    try:
+        for drv in get_system_drives():
+            root = drv.get("mount") or drv.get("root") or ""
+            if root:
+                nicg_bases.append(root)
+    except Exception:
+        pass
+    for base in nicg_bases:
+        if not base:
+            continue
+        cand = os.path.join(base, nicg_rel)
+        if os.path.isfile(cand):
+            found[cand.lower()] = ("NicG Mod Launcher", cand)
 
     for pattern, label in [
         (os.path.join(local_app, r"Discord\app-*\Discord.exe"), "Discord"),
@@ -3331,6 +3409,7 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
     is_high_perf_laptop = bool(is_laptop and is_high_perf_cpu)
 
     gpu_name = ((telemetry or {}).get("name") or "").lower()
+    is_rtx_gpu = bool(re.search(r"rtx\s*[2345]\d{3}", gpu_name))
     is_rtx_40_plus = bool(re.search(r"rtx\s*[45]\d{3}", gpu_name))
     has_nvidia = bool((display_mux or {}).get("has_nvidia") or (telemetry or {}).get("available"))
     has_igpu = bool((display_mux or {}).get("has_igpu"))
@@ -3388,7 +3467,7 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
         recommended_freq_cap_gaming = 0
         recommended_freq_cap_cool = 0
 
-    recommended_hags = bool(is_rtx_40_plus)
+    recommended_hags = bool(is_rtx_gpu)
     recommended_boost_dc = bool(is_laptop and not has_nvidia)
     recommended_max_dc = 85 if (is_laptop and not has_nvidia) else 100
     can_offload_igpu = bool(has_nvidia and has_igpu and not dgpu_only)
@@ -3406,6 +3485,7 @@ def _get_hardware_profile(telemetry: dict = None, display_mux: dict = None) -> d
         "is_laptop": is_laptop,
         "ac_plugged": ac_plugged,
         "is_high_perf_laptop": is_high_perf_laptop,
+        "is_rtx_gpu": is_rtx_gpu,
         "is_rtx_40_plus": is_rtx_40_plus,
         "has_nvidia": has_nvidia,
         "has_igpu": has_igpu,
@@ -3589,6 +3669,7 @@ def _ensure_tuning_backup():
                         "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
                         "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
                         "OverlayTestMode": _reg_read("dwm", "OverlayTestMode", None),
+                        "TdrDelay": _reg_read("gfx_drivers", "TdrDelay", None),
                     }
                     changed = False
                     for rk, rv in v2_reg_defaults.items():
@@ -3649,6 +3730,7 @@ def _ensure_tuning_backup():
                 "Win32PrioritySeparation": _reg_read("prio_ctrl", "Win32PrioritySeparation", None),
                 "DODownloadMode": _reg_read("delivery_opt", "DODownloadMode", None),
                 "OverlayTestMode": _reg_read("dwm", "OverlayTestMode", None),
+                "TdrDelay": _reg_read("gfx_drivers", "TdrDelay", None),
                 "AppGpuPreferences": app_backup,
             },
         }
@@ -3679,6 +3761,9 @@ def _apply_setting_action(setting_id: str, value) -> dict:
         _write_nvdrs_updates({0x00E73211: val, 0x002ECAF2: val})
     elif setting_id == "nv_refresh_rate":
         _write_nvdrs_updates({0x0064B541: 1 if bool(value) else 0})
+    elif setting_id == "nv_shader_cache":
+        iv = int(value)
+        _write_nvdrs_updates({0x00AC8497: iv if iv > 0 else None})
 
     # CPU, PCIe & Intel iGPU Power Plan
     elif setting_id == "cpu_boost_ac":
@@ -3713,6 +3798,12 @@ def _apply_setting_action(setting_id: str, value) -> dict:
             _reg_write_dword("dwm", "OverlayTestMode", 5)
         else:
             _reg_delete_value("dwm", "OverlayTestMode")
+        requires_reboot = True
+    elif setting_id == "win_tdr_delay":
+        if bool(value):
+            _reg_write_dword("gfx_drivers", "TdrDelay", 8)
+        else:
+            _reg_delete_value("gfx_drivers", "TdrDelay")
         requires_reboot = True
     elif setting_id == "win_gamemode":
         on = 1 if bool(value) else 0
@@ -3814,17 +3905,37 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         rec_freq_cap = hw.get("recommended_freq_cap", 0)
 
     rec_low_latency = (resolved_profile == "gaming") and bool(hw["has_nvidia"])
-    rec_hags = bool(hw["recommended_hags"]) and (resolved_profile != "cool_low_spec")
+    rec_hags = (
+        bool(hw.get("is_rtx_gpu"))
+        if resolved_profile == "gaming"
+        else (bool(hw["recommended_hags"]) and (resolved_profile != "cool_low_spec"))
+    )
     rec_core_parking = (resolved_profile != "cool_low_spec")
     rec_boost_dc = (
         True if resolved_profile == "cool_low_spec"
         else (False if resolved_profile == "gaming" else hw["recommended_boost_dc"])
     )
 
+    try:
+        sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
+        c_free_ok = shutil.disk_usage(sys_drive).free >= 25 * (1024**3)
+    except OSError:
+        c_free_ok = False
+    cur_shader_cache = _nv_val(0x00AC8497, -1)
+    rec_shader_cache = 10240 if (resolved_profile != "cool_low_spec" and c_free_ok) else -1
+    shader_cache_optimal = nv_ok and (
+        cur_shader_cache in (10240, 0xFFFFFFFF)
+        if rec_shader_cache == 10240
+        else cur_shader_cache in (-1, 10240, 0xFFFFFFFF)
+    )
+
     dx_global = str(_reg_read("gpu_pref", "DirectXUserGlobalSettings", "") or "")
     vrr_is_on = ("VRROptimizeEnable=1" in dx_global or "SwapEffectUpgradeEnable=1" in dx_global)
     hags_val = _reg_read("gfx_drivers", "HwSchMode", 1)
     mpo_val = _reg_read("dwm", "OverlayTestMode", None)
+    tdr_val = _reg_read("gfx_drivers", "TdrDelay", None)
+    tdr_is_on = (tdr_val is not None and int(tdr_val) >= 8)
+    rec_tdr = (resolved_profile != "cool_low_spec")
     game_mode_val = _reg_read("game_bar", "AutoGameModeEnabled", 0)
     dvr_cfg = _reg_read("game_cfg", "GameDVR_Enabled", 1)
     dvr_cap = _reg_read("game_dvr", "AppCaptureEnabled", 1)
@@ -3945,6 +4056,18 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "current": _nv_val(0x0064B541, 0) == 1, "optimal": True,
             "is_optimal": nv_ok and _nv_val(0x0064B541, 0) == 1,
         },
+        {
+            "id": "nv_shader_cache", "group": "nvidia", "type": "select", "requires_admin": True, "available": nv_ok,
+            "label": "Dung lượng Shader Cache NVIDIA (Giảm khựng biên dịch)",
+            "desc": "Tăng lên 10 GB giúp lưu đủ shader cho game nặng/thế giới mở (GTA VI, UE5), giảm mạnh khựng (stutter) khi vào khu vực mới.",
+            "current": cur_shader_cache, "optimal": rec_shader_cache,
+            "is_optimal": shader_cache_optimal,
+            "options": [
+                {"value": -1, "label": "Mặc định Driver (4 GB)"},
+                {"value": 10240, "label": "10 GB (Khuyên dùng - Giảm khựng shader game nặng/GTA VI)"},
+                {"value": 4294967295, "label": "Không giới hạn (Unlimited - SSD dung lượng lớn)"},
+            ],
+        },
 
         # Group: power
         {
@@ -4004,9 +4127,9 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "id": "win_hags", "group": "windows", "type": "toggle", "requires_admin": True, "available": True, "requires_reboot": True,
             "label": "Hardware-Accelerated GPU Scheduling (HAGS)",
             "desc": (
-                f"Với GPU {dgpu_label} (RTX 40/50 Series), AI khuyên BẬT HAGS để kích hoạt DLSS 3/4 Frame Generation và tăng hiệu năng tối đa (cần Restart nếu thay đổi)."
+                f"Chế độ Gaming với {dgpu_label}: AI khuyên BẬT HAGS để mở khóa DX12 Hardware Flip Queue & DLSS Frame Generation (cần cho game nặng như GTA VI, Cyberpunk, UE5; cần Restart)."
                 if rec_hags
-                else f"Với {dgpu_label} ({hw['form_factor_label']}), AI khuyên TẮT HAGS giúp card rời hạ xung nghỉ sâu hơn (tránh kẹt P0) và không ép điện áp CPU qua Latency Hint (cần Restart nếu thay đổi)."
+                else f"Với {dgpu_label} ({hw['form_factor_label']}), AI khuyên TẮT HAGS giúp card rời hạ xung nghỉ sâu hơn (tránh kẹt P0) và mát máy khi làm việc thường (cần Restart nếu thay đổi)."
             ),
             "current": hags_val == 2, "optimal": rec_hags,
             "is_optimal": (hags_val == 2) if rec_hags else (hags_val != 2),
@@ -4039,6 +4162,13 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
             "desc": "Đặt OverlayTestMode=5 giúp loại bỏ hiện tượng khựng khung hình (micro-stutter) khi chạy chế độ NVIDIA GPU Only hoặc màn hình 120Hz–240Hz có app nền/Discord (cần Restart).",
             "current": mpo_val == 5, "optimal": True,
             "is_optimal": mpo_val == 5,
+        },
+        {
+            "id": "win_tdr_delay", "group": "windows", "type": "toggle", "requires_admin": True, "available": bool(hw["has_nvidia"] or hw.get("gpu_vendor") == "AMD"), "requires_reboot": True,
+            "label": "Tăng ngưỡng chống văng GPU khi nạp Shader nặng (TdrDelay 8s)",
+            "desc": "Tăng thời gian chờ driver GPU từ 2s lên 8s giúp game nặng DX12/Port (GTA VI, Unreal Engine 5) không bị crash DXGI_ERROR_DEVICE_HUNG khi biên dịch shader lớn (cần Restart).",
+            "current": tdr_is_on, "optimal": rec_tdr,
+            "is_optimal": tdr_is_on if rec_tdr else True,
         },
         {
             "id": "win_uwp_bg", "group": "windows", "type": "toggle", "requires_admin": False, "available": True,
@@ -4103,6 +4233,7 @@ def get_system_tuning_status(ai_profile: str = None) -> dict:
         "ai_profile": resolved_profile,
         "is_admin": admin,
         "has_backup": os.path.exists(TUNING_BACKUP_FILE),
+        "auto_mux": mux_daemon.get_status(),
         "hardware_profile": hw,
         "power_scheme": pwr["scheme_name"],
         "display_hz": refresh_hz,
@@ -4884,8 +5015,8 @@ def analyze_system_ai(ai_profile: str = None) -> dict:
         "network": "Mạng & Ping Game",
     }
     high_priority_ids = {
-        "cpu_freq_cap", "nv_optimus", "win_hags", "nv_power_mode",
-        "cpu_boost_ac", "win_gamemode", "win_gamedvr", "win_vrr", "win_mpo_off",
+        "cpu_freq_cap", "nv_optimus", "win_hags", "nv_power_mode", "nv_shader_cache",
+        "cpu_boost_ac", "win_gamemode", "win_gamedvr", "win_vrr", "win_mpo_off", "win_tdr_delay",
         "net_throttling", "win_mmcss_games", "cpu_core_parking",
     }
 
@@ -5266,6 +5397,7 @@ def restore_tuning_defaults() -> dict:
             ("Win32PrioritySeparation", "prio_ctrl", "Win32PrioritySeparation"),
             ("DODownloadMode", "delivery_opt", "DODownloadMode"),
             ("OverlayTestMode", "dwm", "OverlayTestMode"),
+            ("TdrDelay", "gfx_drivers", "TdrDelay"),
         ]:
             if b_key not in reg:
                 continue
@@ -5393,6 +5525,7 @@ def restore_tuning_defaults() -> dict:
             ("chrome_policy", "BackgroundModeEnabled"),
             ("delivery_opt", "DODownloadMode"),
             ("dwm", "OverlayTestMode"),
+            ("gfx_drivers", "TdrDelay"),
         ]:
             try:
                 _reg_delete_value(pk, name)
@@ -5439,6 +5572,377 @@ def restore_tuning_defaults() -> dict:
         ),
         "status": get_system_tuning_status(),
     }
+
+
+class MuxAutoOptimizeDaemon:
+    """Ultra-light background daemon that automatically adapts GPU routing when switching Optimus <-> dGPU-Only."""
+
+    def __init__(self, start_thread: bool = True):
+        cfg = load_settings()
+        self.lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self.is_running = True
+        self.enabled = bool(cfg.get("auto_mux_optimize", True))
+        self.last_dgpu_only = None
+        self.last_mode_label = ""
+        self.last_action_msg = "Đang theo dõi chuyển đổi card..."
+        self.last_switch_str = ""
+        self.switch_count = 0
+        self._thread = None
+        if start_thread:
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+
+    def _sync_for_mux(self, mux: dict) -> dict:
+        try:
+            _ensure_tuning_backup()
+        except Exception:
+            pass
+        dgpu_only = bool(mux.get("dgpu_only_active"))
+        igpu_short = mux.get("igpu_short", "iGPU")
+        changed_items = 0
+        game_fixed = 0
+
+        if dgpu_only:
+            conflicts = _find_conflicting_igpu_prefs()
+            cleared = 0
+            if conflicts:
+                cleared = int(_clear_conflicting_igpu_prefs() or 0)
+                changed_items += cleared
+            if cleared > 0:
+                summary = f"Chuyển sang GPU Only: đã tự gỡ {cleared} xung đột iGPU"
+            else:
+                summary = "Chế độ GPU Only: cấu hình đã tối ưu sạch"
+        else:
+            apps = _discover_offload_apps()
+            for app in apps:
+                if not app.get("is_igpu"):
+                    try:
+                        _reg_write_str("gpu_pref", app["path"], "GpuPreference=1;")
+                        changed_items += 1
+                    except Exception:
+                        pass
+            if changed_items > 0:
+                summary = f"Chuyển về Optimus: đã tự ép {changed_items} app nền sang {igpu_short}"
+            else:
+                summary = f"Chế độ Optimus: app nền đã tách {igpu_short} mát máy"
+
+        try:
+            for gf in _scan_game_gpu_findings("NVIDIA GPU", mux):
+                if gf.get("action_type") == "game_gpu" and gf.get("exe_path"):
+                    _reg_write_str("gpu_pref", gf["exe_path"], "GpuPreference=2;")
+                    game_fixed += 1
+        except Exception:
+            pass
+
+        if game_fixed > 0:
+            summary += f" (+ khóa {game_fixed} game vào card rời)"
+
+        with self.lock:
+            self.last_dgpu_only = dgpu_only
+            self.last_mode_label = mux.get("mode_label", "")
+            self.last_action_msg = summary
+            if changed_items > 0 or game_fixed > 0:
+                self.last_switch_str = datetime.datetime.now().strftime("%H:%M:%S")
+                self.switch_count += 1
+        return {
+            "dgpu_only": dgpu_only,
+            "changed_items": changed_items,
+            "game_fixed": game_fixed,
+            "message": summary,
+        }
+
+    def _worker(self):
+        # Small initial delay so app startup stays instant
+        if self._wake_event.wait(timeout=2.0):
+            self._wake_event.clear()
+        while self.is_running:
+            with self.lock:
+                enabled = self.enabled
+                prev_mode = self.last_dgpu_only
+
+            if not enabled:
+                self._wake_event.wait(timeout=None)
+                self._wake_event.clear()
+                continue
+
+            try:
+                mux = _get_display_mux_info()
+                if not (mux.get("has_nvidia") and mux.get("has_igpu")):
+                    self._wake_event.wait(timeout=30.0)
+                    self._wake_event.clear()
+                    continue
+
+                cur_dgpu_only = bool(mux.get("dgpu_only_active"))
+                if prev_mode is None or cur_dgpu_only != prev_mode:
+                    if prev_mode is not None:
+                        # Give Windows 1.5s to finish MUX display mode transition
+                        if self._wake_event.wait(timeout=1.5):
+                            self._wake_event.clear()
+                            if not self.is_running:
+                                break
+                        mux = _get_display_mux_info()
+                    self._sync_for_mux(mux)
+            except Exception as e:
+                print(f"[MuxAutoOptimizeDaemon Warning]: {e}")
+
+            self._wake_event.wait(timeout=5.0)
+            self._wake_event.clear()
+
+    def get_status(self) -> dict:
+        with self.lock:
+            return {
+                "enabled": self.enabled,
+                "last_mode_label": self.last_mode_label,
+                "last_action_msg": self.last_action_msg,
+                "last_switch_str": self.last_switch_str,
+                "switch_count": self.switch_count,
+            }
+
+    def set_enabled(self, enabled: bool) -> dict:
+        with self.lock:
+            self.enabled = bool(enabled)
+            if self.enabled:
+                self.last_dgpu_only = None
+                self.last_action_msg = "Đang đồng bộ phân luồng GPU..."
+            else:
+                self.last_action_msg = "Đã tạm tắt tự động tối ưu khi chuyển card"
+            save_settings({"auto_mux_optimize": self.enabled})
+        self._wake_event.set()
+        return self.get_status()
+
+    def stop(self):
+        self.is_running = False
+        self._wake_event.set()
+
+
+# Global Auto-MUX adaptive AI daemon
+mux_daemon = MuxAutoOptimizeDaemon()
+
+
+# ==============================================================================
+# MODULE 9: AUTO-UPDATER (GITHUB RELEASES)
+# ==============================================================================
+
+APP_VERSION = "2.6.0"
+GITHUB_REPO = "HuyTran1002/Cleanpc"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+_TRUSTED_UPDATE_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+}
+_app_exit_callback = None
+
+
+def set_app_exit_callback(cb):
+    global _app_exit_callback
+    _app_exit_callback = cb
+
+
+def _parse_semver(ver: str) -> tuple:
+    s = str(ver or "").strip().lstrip("vV")
+    s = re.split(r"[-+]", s, maxsplit=1)[0]
+    nums = []
+    for part in s.split(".")[:3]:
+        m = re.match(r"(\d+)", part.strip())
+        nums.append(int(m.group(1)) if m else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _is_trusted_update_url(url: str) -> bool:
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and (host in _TRUSTED_UPDATE_HOSTS or host.endswith(".githubusercontent.com"))
+    except Exception:
+        return False
+
+
+def check_for_update(timeout: float = 5.0) -> dict:
+    """Check GitHub Releases for a newer CleanPC Master build without blocking startup."""
+    import urllib.request
+    import urllib.error
+
+    base = {
+        "available": False,
+        "current_version": APP_VERSION,
+        "latest_version": APP_VERSION,
+        "download_url": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases",
+        "notes": "",
+        "asset_size": 0,
+        "is_frozen": bool(getattr(sys, "frozen", False)),
+        "status": "up_to_date",
+        "message": f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).",
+    }
+    req = urllib.request.Request(
+        GITHUB_RELEASES_API,
+        headers={
+            "User-Agent": f"CleanPC-Master/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            base["status"] = "no_release"
+            base["message"] = "Chưa có bản phát hành mới trên GitHub Releases."
+            return base
+        base["status"] = "offline"
+        base["message"] = f"Không thể kiểm tra cập nhật (HTTP {e.code})."
+        return base
+    except Exception:
+        base["status"] = "offline"
+        base["message"] = "Không thể kết nối máy chủ cập nhật."
+        return base
+
+    tag = str(data.get("tag_name") or "").strip()
+    latest_ver = tag.lstrip("vV") or APP_VERSION
+    notes = str(data.get("body") or "").strip()
+    if len(notes) > 400:
+        notes = notes[:397].rstrip() + "..."
+    html_url = str(data.get("html_url") or base["release_url"])
+
+    dl_url = ""
+    asset_size = 0
+    assets = data.get("assets") or []
+    preferred = next(
+        (a for a in assets if str(a.get("name") or "").lower() == "cleanpc_master.exe"),
+        None,
+    )
+    if preferred is None:
+        preferred = next(
+            (a for a in assets if str(a.get("name") or "").lower().endswith(".exe")),
+            None,
+        )
+    if preferred:
+        dl_url = str(preferred.get("browser_download_url") or "")
+        asset_size = int(preferred.get("size") or 0)
+
+    available = _parse_semver(latest_ver) > _parse_semver(APP_VERSION)
+    base.update({
+        "available": available,
+        "latest_version": latest_ver,
+        "download_url": dl_url,
+        "release_url": html_url,
+        "notes": notes,
+        "asset_size": asset_size,
+        "status": "update_available" if available else "up_to_date",
+        "message": (
+            f"Có phiên bản mới v{latest_ver} (hiện tại v{APP_VERSION})."
+            if available
+            else f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION})."
+        ),
+    })
+    return base
+
+
+def apply_app_update(download_url: str = "", target_version: str = "") -> dict:
+    """Download verified .exe, launch detached updater script, close running app, and relaunch new version."""
+    import urllib.request
+
+    if not getattr(sys, "frozen", False):
+        return {
+            "success": False,
+            "error": "Tính năng tự cập nhật .exe chỉ hoạt động trên bản đóng gói CleanPC_Master.exe (hiện đang chạy từ mã nguồn Python).",
+        }
+
+    url = str(download_url or "").strip()
+    ver = str(target_version or "").strip()
+    if not url:
+        info = check_for_update()
+        if not info.get("available"):
+            return {"success": False, "error": info.get("message") or "Không có bản cập nhật mới."}
+        url = info.get("download_url", "")
+        ver = info.get("latest_version", "")
+
+    if not url or not _is_trusted_update_url(url):
+        return {"success": False, "error": "Nguồn tải cập nhật không hợp lệ hoặc không an toàn."}
+
+    current_exe = os.path.abspath(sys.executable)
+    update_dir = os.path.join(CONFIG_DIR, "update")
+    os.makedirs(update_dir, exist_ok=True)
+    new_exe = os.path.join(update_dir, "CleanPC_Master_new.exe")
+    bat_path = os.path.join(update_dir, "do_update.bat")
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"CleanPC-Master/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(new_exe, "wb") as out:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+
+        size = os.path.getsize(new_exe)
+        with open(new_exe, "rb") as f:
+            magic = f.read(2)
+        if size < 5 * 1024 * 1024 or magic != b"MZ":
+            try:
+                os.remove(new_exe)
+            except OSError:
+                pass
+            return {"success": False, "error": "Tệp cập nhật tải về không hợp lệ hoặc bị hỏng."}
+
+        exe_name = os.path.basename(current_exe)
+        bat_content = (
+            "@echo off\r\n"
+            "timeout /t 2 /nobreak >nul\r\n"
+            f'taskkill /F /IM "{exe_name}" >nul 2>&1\r\n'
+            "for /L %%i in (1,1,15) do (\r\n"
+            f'  move /Y "{new_exe}" "{current_exe}" >nul 2>&1 && goto launched\r\n'
+            "  timeout /t 1 /nobreak >nul\r\n"
+            ")\r\n"
+            ":launched\r\n"
+            f'start "" "{current_exe}"\r\n'
+            '(goto) 2>nul & del "%~f0"\r\n'
+        )
+        with open(bat_path, "w", encoding="utf-8") as bf:
+            bf.write(bat_content)
+
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags, close_fds=True)
+
+        def _trigger_exit():
+            if callable(_app_exit_callback):
+                try:
+                    _app_exit_callback()
+                    return
+                except Exception:
+                    pass
+            try:
+                mux_daemon.stop()
+            except Exception:
+                pass
+            try:
+                memory_daemon.stop()
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Timer(0.8, _trigger_exit).start()
+        return {
+            "success": True,
+            "message": f"Đã tải xong bản {ver or 'mới'}! App sẽ tự đóng và mở lại phiên bản mới ngay...",
+        }
+    except Exception as e:
+        try:
+            if os.path.exists(new_exe):
+                os.remove(new_exe)
+        except OSError:
+            pass
+        return {"success": False, "error": f"Lỗi khi tải bản cập nhật: {e}"}
 
 
 

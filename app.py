@@ -123,6 +123,10 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
             self._send_json(cleaner_core.analyze_system_ai(ai_profile=profile))
         elif path == "/api/tuning/ping_dns":
             self._send_json(cleaner_core.ping_dns_servers())
+        elif path == "/api/tuning/auto_mux":
+            self._send_json(cleaner_core.mux_daemon.get_status())
+        elif path == "/api/app/update_check":
+            self._send_json(cleaner_core.check_for_update())
         elif path == "/api/security/scan":
             self._send_json(cleaner_core.scan_security_threats())
         elif path.startswith("/api/"):
@@ -327,6 +331,12 @@ class CleanPCHandler(SimpleHTTPRequestHandler):
             self._send_json(res)
         elif path == "/api/tuning/apply_dns":
             res = cleaner_core.apply_dns_preset(body.get("preset", "cloudflare"))
+            self._send_json(res)
+        elif path == "/api/tuning/auto_mux":
+            res = cleaner_core.mux_daemon.set_enabled(bool(body.get("enabled", True)))
+            self._send_json(res)
+        elif path == "/api/app/update_apply":
+            res = cleaner_core.apply_app_update(body.get("download_url", ""), body.get("version", ""))
             self._send_json(res)
         elif path == "/api/security/scan":
             self._send_json(cleaner_core.scan_security_threats())

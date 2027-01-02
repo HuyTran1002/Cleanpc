@@ -993,6 +993,39 @@ function setupEventListeners() {
   });
   const btnPingDns = document.getElementById('btn-ping-dns');
   if (btnPingDns) btnPingDns.addEventListener('click', runDnsPingBenchmark);
+  const btnCheckUpdate = document.getElementById('btn-check-update');
+  if (btnCheckUpdate) btnCheckUpdate.addEventListener('click', () => checkAppUpdate(true));
+  const btnApplyUpdate = document.getElementById('btn-apply-update');
+  if (btnApplyUpdate) btnApplyUpdate.addEventListener('click', applyAppUpdate);
+  const btnDismissUpdate = document.getElementById('btn-dismiss-update');
+  if (btnDismissUpdate) {
+    btnDismissUpdate.addEventListener('click', () => {
+      const b = document.getElementById('app-update-banner');
+      if (b) b.style.display = 'none';
+    });
+  }
+  setTimeout(() => checkAppUpdate(false), 3500);
+  const toggleAutoMux = document.getElementById('toggle-ai-automux');
+  if (toggleAutoMux) {
+    toggleAutoMux.addEventListener('change', async () => {
+      try {
+        const res = await fetch('/api/tuning/auto_mux', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: toggleAutoMux.checked }),
+        });
+        const d = await res.json();
+        const stEl = document.getElementById('ai-automux-status');
+        if (stEl) {
+          const ts = d.last_switch_str ? ` (${d.last_switch_str})` : '';
+          stEl.textContent = `🤖 Auto-MUX AI: ${d.last_action_msg || ''}${ts}`;
+        }
+        showToast(toggleAutoMux.checked ? 'Đã bật tự động tối ưu khi chuyển card.' : 'Đã tắt tự động tối ưu khi chuyển card.', 'info');
+      } catch (e) {
+        showToast(`Lỗi lưu cấu hình Auto-MUX: ${e.message}`, 'error');
+      }
+    });
+  }
   document.querySelectorAll('.dns-preset-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const preset = btn.getAttribute('data-dns-preset');
@@ -1830,6 +1863,20 @@ function renderTuningView(data) {
   if (muxBanner) {
     muxBanner.style.display = (isLaptop && mux.dgpu_only_active) ? 'flex' : 'none';
   }
+  const autoMuxStrip = document.getElementById('ai-automux-strip');
+  if (autoMuxStrip) {
+    const isDualGpu = Boolean(data.hardware_profile && data.hardware_profile.has_nvidia && data.hardware_profile.has_igpu);
+    autoMuxStrip.style.display = isDualGpu ? 'flex' : 'none';
+    if (isDualGpu && data.auto_mux) {
+      const toggleEl = document.getElementById('toggle-ai-automux');
+      if (toggleEl) toggleEl.checked = Boolean(data.auto_mux.enabled);
+      const stEl = document.getElementById('ai-automux-status');
+      if (stEl) {
+        const ts = data.auto_mux.last_switch_str ? ` (${data.auto_mux.last_switch_str})` : '';
+        stEl.textContent = `🤖 Auto-MUX AI: ${data.auto_mux.last_action_msg || 'Sẵn sàng theo dõi chuyển đổi card'}${ts}`;
+      }
+    }
+  }
   const igpuShort = mux.igpu_short || 'iGPU';
 
   const setText = (id, text) => {
@@ -2456,6 +2503,72 @@ async function applyAiSmartRecommendations() {
       btn.innerHTML = origHtml;
       updateAiSelectedCounter();
     }
+  }
+}
+
+let _pendingUpdateInfo = null;
+
+async function checkAppUpdate(manual = false) {
+  const btn = document.getElementById('btn-check-update');
+  const origText = btn ? btn.textContent : '';
+  if (manual && btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang kiểm tra...';
+  }
+  try {
+    const res = await fetch('/api/app/update_check');
+    const data = await res.json();
+    const banner = document.getElementById('app-update-banner');
+    if (data && data.available) {
+      _pendingUpdateInfo = data;
+      const titleEl = document.getElementById('app-update-title');
+      const notesEl = document.getElementById('app-update-notes');
+      if (titleEl) titleEl.textContent = `Có phiên bản mới v${data.latest_version} (hiện tại v${data.current_version})`;
+      if (notesEl) notesEl.textContent = data.notes || 'Bấm "Cập Nhật & Mở Lại Ngay" để tự động tải, đóng app cũ và mở bản mới.';
+      if (banner) banner.style.display = 'flex';
+      if (manual) showToast(data.message || `Có bản mới v${data.latest_version}!`, 'info');
+    } else {
+      if (banner && manual) banner.style.display = 'none';
+      if (manual) showToast((data && data.message) || 'Bạn đang dùng phiên bản mới nhất.', 'success');
+    }
+  } catch (e) {
+    if (manual) showToast(`Không thể kiểm tra cập nhật: ${e.message}`, 'warning');
+  } finally {
+    if (manual && btn) {
+      btn.disabled = false;
+      btn.textContent = origText || '🔄 Kiểm tra cập nhật';
+    }
+  }
+}
+
+async function applyAppUpdate() {
+  const btn = document.getElementById('btn-apply-update');
+  if (!btn) return;
+  const origText = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = '⏳ Đang tải bản cập nhật...';
+  try {
+    const res = await fetch('/api/app/update_apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        download_url: (_pendingUpdateInfo && _pendingUpdateInfo.download_url) || '',
+        version: (_pendingUpdateInfo && _pendingUpdateInfo.latest_version) || '',
+      }),
+    });
+    const d = await res.json();
+    if (d.success) {
+      btn.textContent = '🔄 Đang khởi động lại...';
+      showToast(d.message || 'Đang tự đóng và mở lại phiên bản mới...', 'success');
+    } else {
+      btn.disabled = false;
+      btn.innerHTML = origText;
+      showToast(d.error || 'Không thể cập nhật.', 'danger');
+    }
+  } catch (e) {
+    btn.disabled = false;
+    btn.innerHTML = origText;
+    showToast(`Lỗi khi cập nhật: ${e.message}`, 'danger');
   }
 }
 
