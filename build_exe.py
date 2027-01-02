@@ -5,6 +5,7 @@ Windows UAC elevation, and zero external dependencies.
 """
 
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -17,6 +18,67 @@ if sys.platform == "win32":
         pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _write_version_file(base_dir: str) -> tuple:
+    """Read APP_VERSION from cleaner_core.py and write PyInstaller VSVersionInfo under build/."""
+    ver_str = "2.6.0"
+    core_path = os.path.join(base_dir, "cleaner_core.py")
+    try:
+        with open(core_path, "r", encoding="utf-8", errors="ignore") as f:
+            m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', f.read())
+            if m:
+                ver_str = m.group(1).strip().lstrip("vV")
+    except OSError:
+        pass
+
+    parts = []
+    for p in ver_str.split(".")[:3]:
+        mp = re.match(r"(\d+)", p.strip())
+        parts.append(int(mp.group(1)) if mp else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    ver_tuple = (parts[0], parts[1], parts[2], 0)
+    ver_quad = f"{parts[0]}.{parts[1]}.{parts[2]}.0"
+
+    build_dir = os.path.join(base_dir, "build")
+    os.makedirs(build_dir, exist_ok=True)
+    vf_path = os.path.join(build_dir, "version_info.txt")
+
+    content = f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={ver_tuple},
+    prodvers={ver_tuple},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        u'040904B0',
+        [
+          StringStruct(u'CompanyName', u'CleanPC Master'),
+          StringStruct(u'FileDescription', u'CleanPC Master - AI PC Optimizer & Cleaner'),
+          StringStruct(u'FileVersion', u'{ver_quad}'),
+          StringStruct(u'InternalName', u'CleanPC_Master'),
+          StringStruct(u'LegalCopyright', u'Copyright (C) 2027 CleanPC Master'),
+          StringStruct(u'OriginalFilename', u'CleanPC_Master.exe'),
+          StringStruct(u'ProductName', u'CleanPC Master'),
+          StringStruct(u'ProductVersion', u'{ver_quad}')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)
+"""
+    with open(vf_path, "w", encoding="utf-8") as vf:
+        vf.write(content)
+    return ver_quad, vf_path
 
 def build():
     print("=" * 65)
@@ -61,6 +123,8 @@ def build():
             pass
 
     icon_path = os.path.join(BASE_DIR, "app.ico")
+    app_ver, version_file = _write_version_file(BASE_DIR)
+    print(f"🏷️  Nhúng Windows VersionInfo: {app_ver} ({version_file})")
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--name", target_name,
@@ -68,6 +132,7 @@ def build():
         "--noconsole",
         "--uac-admin",
         f"--icon={icon_path}",
+        f"--version-file={version_file}",
         "--add-data", f"web{os.pathsep}web",
         "--add-data", f"app.ico{os.pathsep}.",
         "--hidden-import", "clr_loader",
